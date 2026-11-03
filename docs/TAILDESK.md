@@ -53,7 +53,7 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 ## 自动构建
 
-.github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。在私有仓库 [TailDesk](https://github.com/jasper2332/TailDesk) 的 Actions 中运行 **TailDesk**：先生成桥接文件，执行 Python/Dart 校验和完整界面 kernel 编译，再在 Windows x64、Mac ARM64、Mac Intel 上构建。产物是包含完整应用的 ZIP，不发布 Release、不使用商业签名证书。
+.github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。在私有仓库 [TailDesk](https://github.com/jasper2332/TailDesk) 的 Actions 中运行 **TailDesk**：先生成桥接文件，执行 Python/Dart 校验和完整界面 kernel 编译，再在 Windows x64、Mac ARM64、Mac Intel 上构建。工作流只上传 Actions ZIP 产物，可另行整理为私有预览版；不使用商业签名证书。
 
 `platform` 可选 `all`、`windows-x64`、`macos-arm64` 或 `macos-x64`，用于单独重建某个平台；默认构建全部。构建脚本固定使用 UTF-8 输出诊断信息，兼容 Windows 默认代码页。
 
@@ -65,15 +65,13 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 ## 当前验证状态与双机验收
 
-当前已在项目 .devtools 目录准备 Flutter 和 Rust 工具链；本机仍缺完整 Xcode、CocoaPods 和 vcpkg 等原生构建依赖，Tailscale 尚待双机安装登录。将项目工具链加入 PATH 后运行 doctor 可查看完整状态。源码实现、原生编译、两机互控分别记录：通过单元测试后，还需要成功生成两个平台的应用并在实际电脑上验证。
+已通过 6 项 Dart/Flutter 测试、新模块静态分析和完整 Dart 客户端 kernel 编译。
 
-已通过新增的 6 项 Dart/Flutter 测试（设备发现、地址过滤、在线与离线操作、首页被控开关），以及新模块静态分析、Python/YAML 语法和构建命令预演。云端同样通过上述校验及桥接生成；恢复桥接产物后，完整 Dart 客户端静态分析没有错误。未安装 Tailscale 时，真实 CLI 探测返回安装登录提示。Windows/macOS 原生安装包与两台电脑互控尚未通过验收。
+Mac ARM64 和 Intel 应用均已构建成功，各通过 3 项原生 Rust 测试。两个安装包均通过本机签名、架构和服务文件检查，ARM64 客户端已在实机成功打开界面。[ARM64 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872054)、[Intel 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872009)。
 
-Rust 单测已尝试执行 `cargo test --lib --features tailnet tailnet::tests --locked`，当前在编译上游原生依赖时失败：缺少 Homebrew 的 opus、libyuv，尚未执行到测试用例。`fetch-bridge` 已实际验证为无匹配上游产物。
+Windows 主程序构建已成功，最后的 Rust 测试和 ZIP 打包仍在进行。[当前构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41612283552/job/125839019203)。
 
-首次云端构建的 Mac ARM64 Rust release 核心已编译成功。客户端构建发现文本组件版本不匹配，已恢复上游 14.0.0，并增加完整 Dart kernel 编译作为原生编译前的检查。
-
-Mac ARM64 已完成应用构建及 3 项原生核心测试，安装包已下载并通过本机签名、arm64 架构及服务文件检查，真实客户端界面已成功打开。[成功构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872054)。
+双机互控、锁屏后重连和重启恢复待两台电脑安装登录 Tailscale、完成系统权限和被控服务设置后验收。
 
 对上游现有文件的修改范围如下；关闭 `tailnet` feature 与 `TAILDESK` define 时沿用上游连接和界面路径。
 

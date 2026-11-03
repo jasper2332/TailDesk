@@ -69,7 +69,9 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 Mac ARM64 和 Intel 应用均已构建成功，各通过 3 项原生 Rust 测试。两个安装包均通过本机签名、架构和服务文件检查，ARM64 客户端已在实机成功打开界面。[ARM64 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872054)、[Intel 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872009)。
 
-Windows 主程序构建已成功，最后的 Rust 测试和 ZIP 打包仍在进行。[当前构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41612283552/job/125839019203)。
+Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功。下载后已检查 ZIP 完整性、主程序及核心 DLL 的 x64 架构，以及 Flutter data 和插件文件。[Windows 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41612283552/job/125839019203)。
+
+三个平台的完整 ZIP 和 SHA-256 校验值整理在[私有预览版下载页](https://github.com/jasper2332/TailDesk/releases/tag/v0.1.0-preview)，需登录有仓库权限的 GitHub 账号。包中的 Mac 应用名和 Windows 程序名仍分别为 RustDesk.app、rustdesk.exe。
 
 双机互控、锁屏后重连和重启恢复待两台电脑安装登录 Tailscale、完成系统权限和被控服务设置后验收。
 

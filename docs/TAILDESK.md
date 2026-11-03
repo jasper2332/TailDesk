@@ -14,6 +14,10 @@ Windows 与 Mac 双向互控，基于 RustDesk 1.5.1 二次开发，通过 Tails
 
 首次登录 Tailscale、macOS 权限授权和 Windows 服务安装，需要在对应电脑上完成。被控电脑需要开机、联网并运行被控服务。
 
+macOS 调用 Tailscale 子进程时继承父环境并显式设置 `TAILSCALE_BE_CLI=1`，避免后台服务缺少终端环境变量时误启动 GUI、无法返回状态 JSON。[官方 CLI 说明](https://tailscale.com/docs/reference/tailscale-cli?tab=macos)
+
+现有 `v0.1.0-preview` Mac 包早于此修复：后台部署时需在被控服务 LaunchAgent 的 `EnvironmentVariables` 中加入 `TAILSCALE_BE_CLI=1`，并重载该服务。保留一个被控服务任务，避免多个任务争抢 IPC 和监听端口；Windows 包不受此问题影响。
+
 Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守。Mac 的 Tailscale 图形客户端随用户登录会话运行，普通锁屏与注销、重启后未登录分别验收。[Tailscale 无人值守说明](https://tailscale.com/docs/how-to/run-unattended)
 
 连接卡顿时先看实际网络路径：运行 tailscale ping <对端100.x地址> 或 tailscale status，direct 表示设备直连，relay 表示 Tailscale 中继。先测家里与公司两地线路，再决定默认画质。[官方连接机制](https://tailscale.com/docs/reference/connection-types)

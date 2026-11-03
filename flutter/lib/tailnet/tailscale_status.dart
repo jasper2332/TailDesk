@@ -97,7 +97,9 @@ class TailnetStatus {
     TailnetStatus? failure;
     for (final executable in candidates) {
       try {
-        final process = await Process.start(executable, ['status', '--json']);
+        final process = await Process.start(executable, ['status', '--json'],
+            environment:
+                Platform.isMacOS ? const {'TAILSCALE_BE_CLI': '1'} : null);
         final output = process.stdout.transform(utf8.decoder).join();
         final stderr = process.stderr.drain<Object?>();
         try {

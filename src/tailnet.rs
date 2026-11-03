@@ -86,6 +86,8 @@ async fn local_ipv4() -> Option<Ipv4Addr> {
     for executable in cli_candidates() {
         let mut command = Command::new(executable);
         command.args(["status", "--json"]).kill_on_drop(true);
+        #[cfg(target_os = "macos")]
+        command.env("TAILSCALE_BE_CLI", "1");
         #[cfg(target_os = "windows")]
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         match tokio::time::timeout(Duration::from_secs(3), command.output()).await {

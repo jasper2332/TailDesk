@@ -57,6 +57,8 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 `platform` 可选 `all`、`windows-x64`、`macos-arm64` 或 `macos-x64`，用于单独重建某个平台；默认构建全部。构建脚本固定使用 UTF-8 输出诊断信息，兼容 Windows 默认代码页。
 
+原生 C++ 依赖使用 vcpkg 的 files 二进制缓存，依赖安装成功后立即保存到 Actions 缓存；后续源码编译或打包失败时，可在下次运行复用这些包。
+
 生成桥接文件在 CI 使用上游固定流程；本机直接恢复相同源码版本的桥接产物。桥接与新模块测试已经在远端运行通过，平台应用的实际构建结果以 Actions 日志和产物为准。
 
 当前上游固定提交没有可下载的匹配桥接产物，`fetch-bridge` 会明确报告失败。本项目 Actions 已生成本分支对应的 `bridge-artifact`，可下载并解压到仓库根目录，再执行本地构建检查。

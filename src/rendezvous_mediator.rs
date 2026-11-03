@@ -280,6 +280,12 @@ impl RendezvousMediator {
         log::info!("server restart");
     }
 
+    #[cfg(feature = "tailnet")]
+    pub async fn start_all() {
+        crate::tailnet::start().await;
+    }
+
+    #[cfg(not(feature = "tailnet"))]
     pub async fn start_all() {
         crate::test_nat_type();
         if config::is_outgoing_only() {

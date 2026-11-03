@@ -1,0 +1,93 @@
+# TailDesk
+
+Windows 与 Mac 双向互控，基于 RustDesk 1.5.1 二次开发，通过 Tailscale 私网连接。无需购买、部署远控服务器。Tailscale 提供组网协调与备用中继，画面与操作由本机远控客户端处理。
+
+源码基线：23e5bb471a040d62f0a6ad52591fb30784265b73，保留上游 AGPL-3.0 许可证。第一版包名和系统服务名沿用 RustDesk，界面使用 TailDesk；系统权限列表中按实际应用名查找。
+
+## 两台电脑如何使用
+
+1. Windows、Mac 分别安装 [Tailscale](https://tailscale.com/download)，登录同一账号，确认两台设备都出现在设备列表中。
+2. 在两台电脑启动本项目构建的客户端。Windows 分发整个 Release 目录，不能只复制 rustdesk.exe；Mac 将 RustDesk.app 放入“应用程序”。
+3. Mac 按提示授予屏幕录制、辅助功能权限；键鼠仍不可用时检查输入监控。Windows 通过客户端安装系统服务，并在已登录的 Tailscale 中启用 Preferences → Run unattended，以便注销和重启未登录时仍可联网。
+4. 被控端先启用“允许此电脑被控制”（默认关闭），并设置访问密码。主控端从 Tailscale 设备列表选择另一台电脑，连接其 100.x.x.x 地址；输入对端密码后进入远控。
+5. 分别完成 Windows 控制 Mac、Mac 控制 Windows 的操作，再验证剪贴板、锁屏后重连、网络中断后重连。
+
+首次登录 Tailscale、macOS 权限授权和 Windows 服务安装，需要在对应电脑上完成。被控电脑需要开机、联网并运行被控服务。
+
+Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守。Mac 的 Tailscale 图形客户端随用户登录会话运行，普通锁屏与注销、重启后未登录分别验收。[Tailscale 无人值守说明](https://tailscale.com/docs/how-to/run-unattended)
+
+连接卡顿时先看实际网络路径：运行 tailscale ping <对端100.x地址> 或 tailscale status，direct 表示设备直连，relay 表示 Tailscale 中继。先测家里与公司两地线路，再决定默认画质。[官方连接机制](https://tailscale.com/docs/reference/connection-types)
+
+## 本地开发与构建
+
+构建入口同时启用 Rust tailnet feature 与 Dart TAILDESK=true，两者缺一会得到不同的运行行为。命令均在仓库根目录执行。
+
+    git submodule update --init --recursive
+    python3 scripts/taildesk.py fetch-bridge
+    python3 scripts/taildesk.py doctor
+    python3 scripts/taildesk.py build --dry-run
+    python3 scripts/taildesk.py build
+
+Windows 使用 python 替换 python3。脚本不安装系统依赖，不修改服务，不设置密码；doctor 只检查环境，缺依赖时 build 会停止并列出原因。
+
+依赖版本和目录：
+
+- Flutter **3.24.5** 在 PATH 中；项目内 SDK 可通过 PATH="$PWD/.devtools/flutter/bin:$PATH" 加入当前终端。extended_text 使用 **13.0.0**，沿用上游为该 Flutter/Dart 版本所做的兼容性调整。
+- Rust：macOS 至少 **1.81**、Windows 至少 **1.75**；cargo、CMake、NASM 在 PATH 中。NASM 使用 2.16.x。
+- macOS：完整 Xcode、CocoaPods、pkg-config。只有 Command Line Tools 时无法构建 macOS Flutter 应用。
+- Windows：Visual Studio 2022 的桌面 C++ 工作负载及 Windows SDK。当前入口支持 Windows x64。
+- vcpkg：固定 9e593bb18ea69cc5095e012465dcd675a822ed0d，设置 VCPKG_ROOT，按仓库 vcpkg.json 安装依赖到其 installed 目录；该基线需要 CMake 4.3 或更高。
+- Flutter/Rust 生成桥接文件：fetch-bridge 使用已登录的 gh 查找固定上游提交的成功运行，验证提交后只恢复 bridge-artifact 中指定文件。没有匹配产物会明确失败，不使用其他版本。此入口不运行本机 codegen。
+
+build 执行的核心命令：
+
+    cargo build --locked --release --features flutter,tailnet,hwcodec
+    flutter build macos --release --dart-define=TAILDESK=true
+
+Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还复制必要的原生动态库、Windows 虚拟显示 DLL 和 macOS 服务 helper；Mac 会在复制 helper 后重新进行本地 ad-hoc 签名。
+
+产物路径：
+
+- macOS：flutter/build/macos/Build/Products/Release/RustDesk.app
+- Windows x64：flutter/build/windows/x64/runner/Release/
+
+## 自动构建
+
+.github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。推送到自己的 GitHub 仓库后，在 Actions 中运行 **TailDesk**：先执行 Python/Dart 校验，再复用上游 bridge workflow，在 Windows x64、Mac ARM64、Mac Intel 上构建。产物是包含完整应用的 ZIP，不发布 Release、不使用商业签名证书。
+
+生成桥接文件在 CI 使用上游固定流程；本机直接恢复相同源码版本的桥接产物。该工作流尚未在远端运行，实际构建结果以 Actions 日志和产物为准。
+
+当前上游固定提交没有可下载的匹配桥接产物，`fetch-bridge` 会明确报告失败。可在本项目的 TailDesk Actions 中生成本分支对应的 `bridge-artifact`，下载并解压到仓库根目录，再执行本地构建检查。
+
+## 当前验证状态与双机验收
+
+当前已在项目 .devtools 目录准备 Flutter 和 Rust 工具链；本机仍缺完整 Xcode、CocoaPods 和 vcpkg 等原生构建依赖，Tailscale 尚待双机安装登录。将项目工具链加入 PATH 后运行 doctor 可查看完整状态。源码实现、原生编译、两机互控分别记录：通过单元测试后，还需要成功生成两个平台的应用并在实际电脑上验证。
+
+已通过新增的 6 项 Dart/Flutter 测试（设备发现、地址过滤、在线与离线操作、首页被控开关），以及新模块静态分析、Python/YAML 语法和构建命令预演。未安装 Tailscale 时，真实 CLI 探测返回安装登录提示。Windows/macOS 原生安装包、远端 CI 与两台电脑互控尚未验证。
+
+Rust 单测已尝试执行 `cargo test --lib --features tailnet tailnet::tests --locked`，当前在编译上游原生依赖时失败：缺少 Homebrew 的 opus、libyuv，尚未执行到测试用例。`fetch-bridge` 已实际验证为无匹配上游产物。
+
+对上游现有文件的修改范围如下；关闭 `tailnet` feature 与 `TAILDESK` define 时沿用上游连接和界面路径。
+
+| 现有文件 | 改变及原因 |
+|---|---|
+| Cargo.toml、src/lib.rs、src/rendezvous_mediator.rs | 增加可选 profile 和模块入口，选用 Tailscale 专用监听 |
+| src/client.rs | 拒绝非 Tailscale IPv4 目标，封住旧 ID、域名和中继入口 |
+| src/common.rs、src/hbbs_http/sync.rs | 该 profile 关闭公共 NAT/注册探测、API 及 HTTP 同步 |
+| src/platform/macos.rs | 该 profile 停用上游后台更新，防止自定义客户端被替换 |
+| flutter/lib/desktop/pages/desktop_home_page.dart | 接入自己的首页，保留原有权限遮罩和授权入口 |
+| flutter/lib/common.dart | 自定义客户端停用上游更新提示 |
+| flutter/pubspec.yaml、flutter/pubspec.lock | 仅将 extended_text 固定到匹配 Flutter 3.24.5 的 13.0.0 |
+| .github/patches/apply_flutter_3.44_source_patches.sh | 同时接受 extended_text 13/14，保持上游桥接流程可运行；已验证两种输入及重复执行 |
+| README.md、.gitignore | 增加项目入口说明，忽略本地工具链、日志和构建产物 |
+
+| 项目 | 验收方法 |
+|---|---|
+| 两端网络 | 两台设备登录 Tailscale，实际记录 direct/relay 和延迟 |
+| Windows → Mac | 打开窗口、键鼠输入、文本剪贴板、多屏切换 |
+| Mac → Windows | 相同操作，并检查 UAC 场景 |
+| 无人值守 | 锁屏后重连、注销、服务自动启动、断网恢复 |
+| 重启 | Windows 重启后恢复；Mac 按实际机型、系统和 FileVault 状态单独验证 |
+| 出包 | 对每个平台记录构建命令、退出码和产物路径 |
+
+参考：[RustDesk 源码](https://github.com/rustdesk/rustdesk/tree/1.5.1)、[Tailscale 与 RustDesk 官方配置](https://tailscale.com/docs/solutions/access-remote-desktops-with-rustdesk)、[macOS 构建依赖](https://rustdesk.com/docs/en/dev/build/osx/)。

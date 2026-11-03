@@ -22,6 +22,7 @@ path = "src/service.rs"
 
 [features]
 inline = []
+tailnet = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
 use_rubato = ["rubato"]
 use_dasp = ["dasp"]

@@ -60,3 +60,9 @@ flutter/web/
 /third_party/libdrmtap/
 # Local git worktrees
 .worktrees/
+
+# Local TailDesk development tools and diagnostics
+/.devtools/
+/.downloads/
+/.logs/
+/dist/

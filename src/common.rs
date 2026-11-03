@@ -693,6 +693,9 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    if cfg!(feature = "tailnet") {
+        return;
+    }
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -870,6 +873,9 @@ async fn test_rendezvous_server_() {
 }
 
 pub fn test_rendezvous_server() {
+    if cfg!(feature = "tailnet") {
+        return;
+    }
     std::thread::spawn(test_rendezvous_server_);
 }
 
@@ -1044,6 +1050,9 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
+    if cfg!(feature = "tailnet") {
+        return;
+    }
     if is_custom_client() {
         return;
     }
@@ -1254,6 +1263,9 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
+    if cfg!(feature = "tailnet") {
+        return String::new();
+    }
     if Config::no_register_device() {
         return "".to_owned();
     }

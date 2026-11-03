@@ -431,6 +431,8 @@ impl Client {
         (i32, String),
         bool,
     )> {
+        #[cfg(feature = "tailnet")]
+        crate::tailnet::validate_peer(peer)?;
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }

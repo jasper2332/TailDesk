@@ -32,7 +32,7 @@ Windows 使用 python 替换 python3。脚本不安装系统依赖，不修改�
 
 依赖版本和目录：
 
-- Flutter **3.24.5** 在 PATH 中；项目内 SDK 可通过 PATH="$PWD/.devtools/flutter/bin:$PATH" 加入当前终端。extended_text 使用 **13.0.0**，沿用上游为该 Flutter/Dart 版本所做的兼容性调整。
+- Flutter **3.24.5** 在 PATH 中；项目内 SDK 可通过 PATH="$PWD/.devtools/flutter/bin:$PATH" 加入当前终端。应用保留上游的 extended_text **14.0.0**；桥接工作流为 Flutter 3.22.3 临时使用的 13.0.0 不用于客户端构建。
 - Rust：macOS 至少 **1.81**、Windows 至少 **1.75**；cargo、CMake、NASM 在 PATH 中。NASM 使用 2.16.x。
 - macOS：完整 Xcode、CocoaPods、pkg-config。只有 Command Line Tools 时无法构建 macOS Flutter 应用。
 - Windows：Visual Studio 2022 的桌面 C++ 工作负载及 Windows SDK。当前入口支持 Windows x64。
@@ -53,19 +53,21 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 ## 自动构建
 
-.github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。推送到自己的 GitHub 仓库后，在 Actions 中运行 **TailDesk**：先执行 Python/Dart 校验，再复用上游 bridge workflow，在 Windows x64、Mac ARM64、Mac Intel 上构建。产物是包含完整应用的 ZIP，不发布 Release、不使用商业签名证书。
+.github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。在私有仓库 [TailDesk](https://github.com/jasper2332/TailDesk) 的 Actions 中运行 **TailDesk**：先生成桥接文件，执行 Python/Dart 校验和完整界面 kernel 编译，再在 Windows x64、Mac ARM64、Mac Intel 上构建。产物是包含完整应用的 ZIP，不发布 Release、不使用商业签名证书。
 
-生成桥接文件在 CI 使用上游固定流程；本机直接恢复相同源码版本的桥接产物。该工作流尚未在远端运行，实际构建结果以 Actions 日志和产物为准。
+生成桥接文件在 CI 使用上游固定流程；本机直接恢复相同源码版本的桥接产物。桥接与新模块测试已经在远端运行通过，平台应用的实际构建结果以 Actions 日志和产物为准。
 
-当前上游固定提交没有可下载的匹配桥接产物，`fetch-bridge` 会明确报告失败。可在本项目的 TailDesk Actions 中生成本分支对应的 `bridge-artifact`，下载并解压到仓库根目录，再执行本地构建检查。
+当前上游固定提交没有可下载的匹配桥接产物，`fetch-bridge` 会明确报告失败。本项目 Actions 已生成本分支对应的 `bridge-artifact`，可下载并解压到仓库根目录，再执行本地构建检查。
 
 ## 当前验证状态与双机验收
 
 当前已在项目 .devtools 目录准备 Flutter 和 Rust 工具链；本机仍缺完整 Xcode、CocoaPods 和 vcpkg 等原生构建依赖，Tailscale 尚待双机安装登录。将项目工具链加入 PATH 后运行 doctor 可查看完整状态。源码实现、原生编译、两机互控分别记录：通过单元测试后，还需要成功生成两个平台的应用并在实际电脑上验证。
 
-已通过新增的 6 项 Dart/Flutter 测试（设备发现、地址过滤、在线与离线操作、首页被控开关），以及新模块静态分析、Python/YAML 语法和构建命令预演。未安装 Tailscale 时，真实 CLI 探测返回安装登录提示。Windows/macOS 原生安装包、远端 CI 与两台电脑互控尚未验证。
+已通过新增的 6 项 Dart/Flutter 测试（设备发现、地址过滤、在线与离线操作、首页被控开关），以及新模块静态分析、Python/YAML 语法和构建命令预演。云端同样通过上述校验及桥接生成；恢复桥接产物后，完整 Dart 客户端静态分析没有错误。未安装 Tailscale 时，真实 CLI 探测返回安装登录提示。Windows/macOS 原生安装包与两台电脑互控尚未通过验收。
 
 Rust 单测已尝试执行 `cargo test --lib --features tailnet tailnet::tests --locked`，当前在编译上游原生依赖时失败：缺少 Homebrew 的 opus、libyuv，尚未执行到测试用例。`fetch-bridge` 已实际验证为无匹配上游产物。
+
+首次云端构建的 Mac ARM64 Rust release 核心已编译成功。客户端构建发现文本组件版本不匹配，已恢复上游 14.0.0，并增加完整 Dart kernel 编译作为原生编译前的检查。
 
 对上游现有文件的修改范围如下；关闭 `tailnet` feature 与 `TAILDESK` define 时沿用上游连接和界面路径。
 
@@ -77,8 +79,6 @@ Rust 单测已尝试执行 `cargo test --lib --features tailnet tailnet::tests -
 | src/platform/macos.rs | 该 profile 停用上游后台更新，防止自定义客户端被替换 |
 | flutter/lib/desktop/pages/desktop_home_page.dart | 接入自己的首页，保留原有权限遮罩和授权入口 |
 | flutter/lib/common.dart | 自定义客户端停用上游更新提示 |
-| flutter/pubspec.yaml、flutter/pubspec.lock | 仅将 extended_text 固定到匹配 Flutter 3.24.5 的 13.0.0 |
-| .github/patches/apply_flutter_3.44_source_patches.sh | 同时接受 extended_text 13/14，保持上游桥接流程可运行；已验证两种输入及重复执行 |
 | README.md、.gitignore | 增加项目入口说明，忽略本地工具链、日志和构建产物 |
 
 | 项目 | 验收方法 |

@@ -24,7 +24,7 @@ Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守�
 
 ## Android 使用
 
-首版 Android 支持 Android 6 及以上的 arm64-v8a 手机，包名 `io.taildesk.android`，应用名 TailDesk，使用固定发布签名以支持后续覆盖升级。
+首版 APK 可安装在 Android 6 及以上的 arm64-v8a 手机；电脑控制手机的点击、滑动等无障碍操作要求 Android 7 及以上。包名 `io.taildesk.android`，应用名 TailDesk，使用固定发布签名以支持后续覆盖升级。
 
 1. 手机安装 Tailscale，登录与电脑相同的网络并连接；确认 TailDesk 包含在 VPN 的应用范围中。
 2. 手机控制电脑：在“控制电脑”页输入电脑的 `100.x.x.x` 地址，连接后输入电脑端访问密码。

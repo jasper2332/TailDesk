@@ -199,6 +199,61 @@ def build(dry_run=False):
     return 0
 
 
+def build_android(dry_run=False, build_number=1):
+    if not dry_run and platform.system() != "Linux":
+        raise RuntimeError("Android 构建入口使用 Linux；请运行 platform=android-arm64 的私有 Actions")
+    if build_number < 1 or build_number > 2100000000:
+        raise RuntimeError("Android build number 必须介于 1 和 2100000000")
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", ""))
+    vcpkg = Path(os.environ.get("VCPKG_ROOT", ""))
+    env = os.environ.copy()
+    env["ANDROID_NDK_ROOT"] = str(ndk)
+    if not dry_run:
+        missing = [name for name in BRIDGE_FILES if not (ROOT / name).is_file()]
+        if missing:
+            raise RuntimeError("缺少本次源码生成的 bridge-artifact：" + ", ".join(missing))
+        ok, flutter = capture(["flutter", "--version", "--machine"])
+        if not ok or json.loads(flutter).get("frameworkVersion") != FLUTTER_VERSION:
+            raise RuntimeError("Android 构建需要 Flutter " + FLUTTER_VERSION)
+        ok, cargo_ndk = capture(["cargo", "ndk", "--version"])
+        if not ok or not re.search(r"\b3\.1\.2\b", cargo_ndk):
+            raise RuntimeError("需要 cargo install cargo-ndk --version 3.1.2 --locked")
+        revision = ndk / "source.properties"
+        if not os.environ.get("ANDROID_NDK_HOME") or not revision.is_file() or "28.2.13676358" not in revision.read_text():
+            raise RuntimeError("设置 ANDROID_NDK_HOME 指向 NDK r28c (28.2.13676358)")
+        if not os.environ.get("VCPKG_ROOT") or not (vcpkg / "installed/arm64-android/lib").is_dir():
+            raise RuntimeError("先运行 flutter/build_android_deps.sh arm64-v8a 安装 pinned vcpkg 依赖")
+        if not (ROOT / "flutter/android/key.properties").is_file():
+            raise RuntimeError("缺少 Android release 签名配置 flutter/android/key.properties；不使用临时 debug 签名")
+
+    def run(command, cwd=ROOT):
+        command = [shutil.which(str(command[0])) or str(command[0]), *command[1:]]
+        print("{} > {}".format(cwd.relative_to(ROOT) if cwd != ROOT else ".",
+                              subprocess.list2cmdline([str(item) for item in command])), flush=True)
+        if not dry_run:
+            subprocess.run(command, cwd=cwd, env=env, check=True)
+
+    run(["flutter", "pub", "get"], ROOT / "flutter")
+    run(["cargo", "ndk", "--platform", "21", "--target", "aarch64-linux-android", "build",
+         "--locked", "--release", "--lib", "--features", FEATURES])
+    libraries = ROOT / "flutter/android/app/src/main/jniLibs/arm64-v8a"
+    for source, name in (
+        (ROOT / "target/aarch64-linux-android/release/liblibrustdesk.so", "librustdesk.so"),
+        (ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so",
+         "libc++_shared.so"),
+    ):
+        print("copy {} -> {}".format(source, libraries / name))
+        if not dry_run:
+            libraries.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, libraries / name)
+    run(["flutter", "build", "apk", "--release", "--target-platform", "android-arm64", "--split-per-abi",
+         "--dart-define=TAILDESK=true", "--android-project-arg=taildesk=true",
+         "--build-name=0.2.0", "--build-number=" + str(build_number)], ROOT / "flutter")
+    output = ROOT / "flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+    print("\n{}产物路径：{}".format("计划" if dry_run else "构建", output))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="TailDesk 开发入口；不安装依赖、不修改系统服务")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -206,12 +261,17 @@ def main():
     commands.add_parser("fetch-bridge", help="恢复固定上游提交的 FFI 产物；需要 gh 登录")
     builder = commands.add_parser("build", help="同时构建 tailnet 核心和 TailDesk 界面")
     builder.add_argument("--dry-run", action="store_true", help="只显示准确构建命令，不执行")
+    android = commands.add_parser("build-android", help="Linux 上构建持久签名的 TailDesk arm64 APK")
+    android.add_argument("--dry-run", action="store_true", help="只显示准确构建命令，不执行")
+    android.add_argument("--build-number", type=int, default=1, help="Android 升级版本号；每次发布递增")
     args = parser.parse_args()
     try:
         if args.command == "doctor":
             return 0 if doctor() else 1
         if args.command == "fetch-bridge":
             return fetch_bridge()
+        if args.command == "build-android":
+            return build_android(args.dry_run, args.build_number)
         return build(args.dry_run)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print("构建失败：{}".format(error), file=sys.stderr)

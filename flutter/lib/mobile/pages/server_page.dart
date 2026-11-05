@@ -14,6 +14,7 @@ import '../../consts.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
 import '../../utils/android_documents.dart';
+import '../../tailnet/taildesk_android_page.dart';
 import 'home_page.dart';
 
 class ServerPage extends StatefulWidget implements PageShape {
@@ -62,13 +63,14 @@ class _DropDownAction extends StatelessWidget {
           final isAllowNumericOneTimePassword =
               gFFI.serverModel.allowNumericOneTimePassword;
           return [
-            if (!isChangeIdDisabled())
+            if (!(isAndroid && isTaildeskAndroid) && !isChangeIdDisabled())
               PopupMenuItem(
                 enabled: gFFI.serverModel.connectStatus > 0,
                 value: "changeID",
                 child: Text(translate("Change ID")),
               ),
-            if (!isChangeIdDisabled()) const PopupMenuDivider(),
+            if (!(isAndroid && isTaildeskAndroid) && !isChangeIdDisabled())
+              const PopupMenuDivider(),
             PopupMenuItem(
               value: 'AcceptSessionsViaPassword',
               child: listTile(
@@ -211,9 +213,26 @@ class _ServerPageState extends State<ServerPage> {
                       mainAxisAlignment: MainAxisAlignment.start,
                       children: [
                         buildPresetPasswordWarningMobile(),
-                        gFFI.serverModel.isStart
-                            ? ServerInfo()
-                            : ServiceNotRunningNotification(),
+                        if (isAndroid && isTaildeskAndroid) ...[
+                          TaildeskAndroidHostInfo(
+                            temporaryPassword: serverModel.approveMode !=
+                                        'click' &&
+                                    serverModel.verificationMethod !=
+                                        kUsePermanentPassword
+                                ? serverModel.serverPasswd.text
+                                : null,
+                            onSetPassword: isChangePermanentPasswordDisabled()
+                                ? null
+                                : () => setPasswordDialog(),
+                            onRefreshPassword: () =>
+                                bind.mainUpdateTemporaryPassword(),
+                          ),
+                          if (!serverModel.isStart)
+                            ServiceNotRunningNotification(),
+                        ] else
+                          gFFI.serverModel.isStart
+                              ? ServerInfo()
+                              : ServiceNotRunningNotification(),
                         const ConnectionManager(),
                         const PermissionChecker(),
                         SizedBox.fromSize(size: const Size(0, 15.0)),

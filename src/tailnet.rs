@@ -2,16 +2,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
 use serde::Deserialize;
 
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+use std::{io::ErrorKind, path::PathBuf};
 #[cfg(feature = "tailnet")]
-use std::{io::ErrorKind, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 #[cfg(feature = "tailnet")]
 use base::config::keys::OPTION_DIRECT_SERVER;
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+use hbb_common::tokio::process::Command;
 #[cfg(feature = "tailnet")]
 use hbb_common::{
     config::{self, option2bool, Config},
     log,
-    tokio::{self, net::TcpListener, process::Command, time::Instant},
+    tokio::{self, net::TcpListener, time::Instant},
 };
 
 pub(crate) fn is_tailnet_ip(ip: IpAddr) -> bool {
@@ -60,7 +64,7 @@ fn status_ipv4(data: &[u8]) -> Result<Option<Ipv4Addr>, serde_json::Error> {
     }))
 }
 
-#[cfg(feature = "tailnet")]
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
 fn cli_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "macos")]
@@ -81,7 +85,7 @@ fn cli_candidates() -> Vec<PathBuf> {
     paths
 }
 
-#[cfg(feature = "tailnet")]
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
 async fn local_ipv4() -> Option<Ipv4Addr> {
     for executable in cli_candidates() {
         let mut command = Command::new(executable);
@@ -137,6 +141,33 @@ async fn local_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
+#[cfg(any(target_os = "android", test))]
+fn android_ipv4(address: &str) -> Option<Ipv4Addr> {
+    address
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| is_tailnet_ip(IpAddr::V4(*ip)))
+}
+
+#[cfg(all(feature = "tailnet", target_os = "android"))]
+async fn local_ipv4() -> Option<Ipv4Addr> {
+    match tokio::task::spawn_blocking(|| {
+        scrap::android::call_main_service_get_by_name("tailnet-ipv4")
+    })
+    .await
+    {
+        Ok(Ok(address)) => android_ipv4(&address),
+        result => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(30),
+                warn,
+                "Cannot read Android VPN address: {result:?}"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(feature = "tailnet")]
 pub(crate) async fn start() {
     if config::is_outgoing_only() {
@@ -167,6 +198,10 @@ async fn direct_server(server: crate::server::ServerPtr) {
         if enabled && Instant::now() >= next_check {
             local_ip = local_ipv4().await;
             next_check = Instant::now() + Duration::from_secs(5);
+        }
+        #[cfg(target_os = "android")]
+        if !service_stopped && (!enabled || local_ip.is_none()) {
+            server.write().unwrap().close_connections();
         }
         let target = if enabled {
             local_ip.map(|ip| SocketAddr::new(IpAddr::V4(ip), 21118))
@@ -301,5 +336,23 @@ mod tests {
             assert_eq!(status_ipv4(status).unwrap(), None);
         }
         assert!(status_ipv4(b"not JSON").is_err());
+    }
+
+    #[test]
+    fn android_vpn_address_must_be_a_local_tailnet_ipv4() {
+        assert_eq!(
+            android_ipv4("100.88.1.2"),
+            Some(Ipv4Addr::new(100, 88, 1, 2))
+        );
+        for address in [
+            "",
+            "100.63.255.255",
+            "100.128.0.0",
+            "192.168.1.2",
+            "fd7a:115c:a1e0::1",
+            "100.88.1.2:21118",
+        ] {
+            assert_eq!(android_ipv4(address), None, "{address}");
+        }
     }
 }

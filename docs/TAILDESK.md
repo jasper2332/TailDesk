@@ -1,6 +1,6 @@
 # TailDesk
 
-Windows 与 Mac 双向互控，基于 RustDesk 1.5.1 二次开发，通过 Tailscale 私网连接。无需购买、部署远控服务器。Tailscale 提供组网协调与备用中继，画面与操作由本机远控客户端处理。
+Windows、Mac 与 Android 双向远控，基于 RustDesk 1.5.1 二次开发，通过 Tailscale 私网连接。无需购买、部署远控服务器。Tailscale 提供组网协调与备用中继，画面与操作由本机远控客户端处理。
 
 源码基线：23e5bb471a040d62f0a6ad52591fb30784265b73，保留上游 AGPL-3.0 许可证。第一版包名和系统服务名沿用 RustDesk，界面使用 TailDesk；系统权限列表中按实际应用名查找。
 
@@ -21,6 +21,29 @@ macOS 调用 Tailscale 子进程时继承父环境并显式设置 `TAILSCALE_BE_
 Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守。Mac 的 Tailscale 图形客户端随用户登录会话运行，普通锁屏与注销、重启后未登录分别验收。[Tailscale 无人值守说明](https://tailscale.com/docs/how-to/run-unattended)
 
 连接卡顿时先看实际网络路径：运行 tailscale ping <对端100.x地址> 或 tailscale status，direct 表示设备直连，relay 表示 Tailscale 中继。先测家里与公司两地线路，再决定默认画质。[官方连接机制](https://tailscale.com/docs/reference/connection-types)
+
+## Android 使用
+
+首版 Android 支持 Android 6 及以上的 arm64-v8a 手机，包名 `io.taildesk.android`，应用名 TailDesk，使用固定发布签名以支持后续覆盖升级。
+
+1. 手机安装 Tailscale，登录与电脑相同的网络并连接；确认 TailDesk 包含在 VPN 的应用范围中。
+2. 手机控制电脑：在“控制电脑”页输入电脑的 `100.x.x.x` 地址，连接后输入电脑端访问密码。
+3. 电脑控制手机：在手机“共享屏幕”页开启“允许此手机被控制”、设置访问密码，再启动共享服务并按系统提示确认屏幕录制、开启辅助功能。电脑端在“通过地址连接”输入手机显示的 `100.x.x.x` 地址。
+
+现有 Windows/Mac 预览包可直接通过地址连接手机。Android 首版使用手动地址，不依赖手机上的 Tailscale Shell 命令或公共 RustDesk ID。
+
+Android 通过当前应用的活动 VPN 网络读取 `100.64.0.0/10` 内的本机 IPv4，避免使用蜂窝网络的 CGN 地址；同时检查官方 Tailscale 应用是否安装。系统公开 API 不向普通应用提供其他 VPN 的归属 UID，因此需要用户在 Tailscale 中确认连接及应用范围。[Android 网络状态 API](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)
+
+开启手机接入不会代替系统屏幕共享授权。新共享会话需要在手机上确认，辅助功能用于电脑端的点击、滑动和键盘输入；锁屏或系统停止共享后，按手机提示重新授权。[Android 屏幕共享说明](https://developer.android.com/media/grow/media-projection)
+
+屏幕共享授权或 VPN 地址失效后，后台按现有约 5 秒轮询关闭监听并断开远控会话；停止共享服务或关闭手机接入同样结束被控连接。
+
+Android 构建在 Linux 上运行，使用 Flutter 3.24.5、Rust 1.75、NDK r28c、cargo-ndk 3.1.2 和固定 vcpkg 基线。准备签名文件 `flutter/android/key.properties` 后运行：
+
+    python3 scripts/taildesk.py build-android --dry-run
+    python3 scripts/taildesk.py build-android --build-number 1
+
+私有 Actions 选择 `platform=android-arm64` 只构建 Android；默认 `all` 沿用三个桌面平台。签名密钥在私有仓库 secrets 中管理，APK、校验信息及对应源码随产物上传。
 
 ## 本地开发与构建
 
@@ -89,6 +112,11 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 | src/platform/macos.rs | 该 profile 停用上游后台更新，防止自定义客户端被替换 |
 | flutter/lib/desktop/pages/desktop_home_page.dart | 接入自己的首页，保留原有权限遮罩和授权入口 |
 | flutter/lib/common.dart | 自定义客户端停用上游更新提示 |
+| src/tailnet.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址；停止授权或接入后断开 Android 被控连接，桌面 CLI 路径保留 |
+| flutter/lib/mobile/pages/home_page.dart、server_page.dart | 仅 Android TailDesk 构建接入专用控制页和手机信息卡，保留原录屏、辅助功能与连接确认流程 |
+| Android MainActivity.kt、MainService.kt | 增加只读 VPN 地址接口，保证共享授权状态对 JNI 后台线程可见 |
+| AndroidManifest.xml、app/build.gradle | 增加 Tailscale 包查询及品牌占位符，TailDesk 构建使用独立包名、Android 6+ 和持久签名 |
+| scripts/taildesk.py、taildesk.yml | 增加 Android 单平台构建、签名、原生库检查与对应源码产物 |
 | README.md、.gitignore | 增加项目入口说明，忽略本地工具链、日志和构建产物 |
 
 | 项目 | 验收方法 |

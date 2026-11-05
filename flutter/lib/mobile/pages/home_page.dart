@@ -7,6 +7,7 @@ import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
+import '../../tailnet/taildesk_android_page.dart';
 import 'connection_page.dart';
 
 abstract class PageShape extends Widget {
@@ -48,9 +49,13 @@ class HomePageState extends State<HomePage> {
   void initPages() {
     _pages.clear();
     if (!bind.isIncomingOnly()) {
-      _pages.add(ConnectionPage(
-        appBarActions: [],
-      ));
+      if (isAndroid && isTaildeskAndroid) {
+        _pages.add(const TaildeskAndroidConnectionPage());
+      } else {
+        _pages.add(ConnectionPage(
+          appBarActions: [],
+        ));
+      }
     }
     if (isAndroid && !bind.isOutgoingOnly()) {
       _chatPageTabIndex = _pages.length;
@@ -150,7 +155,9 @@ class HomePageState extends State<HomePage> {
         ],
       );
     }
-    return Text(bind.mainGetAppNameSync());
+    return Text(isAndroid && isTaildeskAndroid
+        ? 'TailDesk'
+        : bind.mainGetAppNameSync());
   }
 }
 

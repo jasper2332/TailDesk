@@ -1,10 +1,11 @@
 [TailDesk 使用与构建说明](docs/TAILDESK.md)
 
-本分支基于 RustDesk 1.5.1，为 Windows 与 macOS 提供 Tailscale 专用远控模式。
+本分支基于 RustDesk 1.5.1，为 Windows、macOS 与 Android 提供 Tailscale 专用远控模式。
 `tailnet` Cargo feature 与 `TAILDESK=true` Flutter define 必须同时启用；
 通过 `python3 scripts/taildesk.py doctor` 检查依赖，再运行 `python3 scripts/taildesk.py build`。
-两台电脑需运行 Tailscale 并加入同一网络。首次启动后开启被控接入、设置访问密码，
+电脑和手机需运行 Tailscale 并加入同一网络。首次启动后开启被控接入、设置访问密码，
 并完成系统权限与后台服务配置。构建和双机验收状态见上面的说明。
+Android arm64 APK 使用 `python3 scripts/taildesk.py build-android` 或 Actions 的 `android-arm64` 选项构建。
 
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>

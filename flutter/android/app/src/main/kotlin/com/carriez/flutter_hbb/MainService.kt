@@ -97,6 +97,7 @@ class MainService : Service() {
     @Keep
     fun rustGetByName(name: String): String {
         return when (name) {
+            "tailnet-ipv4" -> if (isReady) TailnetNetwork.ipv4(this) else ""
             "screen_size" -> {
                 JSONObject().apply {
                     put("width",SCREEN_INFO.width)
@@ -190,6 +191,7 @@ class MainService : Service() {
     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
 
     companion object {
+        @Volatile
         private var _isReady = false // media permission ready status
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status

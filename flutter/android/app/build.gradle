@@ -9,6 +9,7 @@ plugins {
 }
 
 def keystoreProperties = new Properties()
+def taildesk = project.findProperty('taildesk') == 'true'
 def keystorePropertiesFile = rootProject.file('key.properties')
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
@@ -83,6 +84,9 @@ protobuf {
 
 android {
     namespace "com.carriez.flutter_hbb"
+    if (taildesk) {
+        ndkVersion "28.2.13676358"
+    }
     compileSdkVersion 36
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
@@ -100,7 +104,15 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId "com.carriez.flutter_hbb"
+        if (taildesk) {
+            applicationId "io.taildesk.android"
+        }
+        manifestPlaceholders.taildeskAppLabel = taildesk ? 'TailDesk' : 'RustDesk'
+        manifestPlaceholders.taildeskInputLabel = taildesk ? 'TailDesk Input' : 'RustDesk Input'
         minSdkVersion 22
+        if (taildesk) {
+            minSdkVersion 23
+        }
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
@@ -108,6 +120,9 @@ android {
 
     signingConfigs {
       release {
+        if (taildesk) {
+            storeType 'PKCS12'
+        }
         keyAlias keystoreProperties['keyAlias']
         keyPassword keystoreProperties['keyPassword']
         storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null

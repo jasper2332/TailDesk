@@ -290,6 +290,13 @@ class MainActivity : FlutterActivity() {
             if (documentPicker.handle(call, result)) return@setMethodCallHandler
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
+                "get_tailnet_ipv4" -> {
+                    try {
+                        result.success(TailnetNetwork.ipv4(context))
+                    } catch (e: SecurityException) {
+                        result.error("tailnet_network_unavailable", "Cannot inspect the VPN network", null)
+                    }
+                }
                 "init_service" -> {
                     Intent(activity, MainService::class.java).also {
                         bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)

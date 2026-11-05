@@ -234,7 +234,7 @@ def build_android(dry_run=False, build_number=1):
             subprocess.run(command, cwd=cwd, env=env, check=True)
 
     run(["flutter", "pub", "get"], ROOT / "flutter")
-    run(["cargo", "ndk", "--platform", "21", "--target", "aarch64-linux-android", "build",
+    run(["cargo", "ndk", "--bindgen", "--platform", "21", "--target", "aarch64-linux-android", "build",
          "--locked", "--release", "--lib", "--features", FEATURES])
     libraries = ROOT / "flutter/android/app/src/main/jniLibs/arm64-v8a"
     for source, name in (

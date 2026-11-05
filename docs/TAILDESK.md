@@ -2,7 +2,7 @@
 
 Windows、Mac 与 Android 双向远控，基于 RustDesk 1.5.1 二次开发，通过 Tailscale 私网连接。无需购买、部署远控服务器。Tailscale 提供组网协调与备用中继，画面与操作由本机远控客户端处理。
 
-源码基线：23e5bb471a040d62f0a6ad52591fb30784265b73，保留上游 AGPL-3.0 许可证。第一版包名和系统服务名沿用 RustDesk，界面使用 TailDesk；系统权限列表中按实际应用名查找。
+源码基线：23e5bb471a040d62f0a6ad52591fb30784265b73，保留上游 AGPL-3.0 许可证。桌面第一版包名和系统服务名沿用 RustDesk，界面使用 TailDesk；系统权限列表中按实际应用名查找。
 
 ## 两台电脑如何使用
 
@@ -25,6 +25,8 @@ Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守�
 ## Android 使用
 
 首版 APK 可安装在 Android 6 及以上的 arm64-v8a 手机；电脑控制手机的点击、滑动等无障碍操作要求 Android 7 及以上。包名 `io.taildesk.android`，应用名 TailDesk，使用固定发布签名以支持后续覆盖升级。
+
+安装包及对应源码见 [Android 预览版下载页](https://github.com/jasper2332/TailDesk/releases/tag/v0.2.0-android-preview)，安装 `TailDesk-android-arm64.apk`。手机远控时关闭 Clash 的 VPN，再开启 Tailscale。
 
 1. 手机安装 Tailscale，登录与电脑相同的网络并连接；确认 TailDesk 包含在 VPN 的应用范围中。
 2. 手机控制电脑：在“控制电脑”页输入电脑的 `100.x.x.x` 地址，连接后输入电脑端访问密码。
@@ -82,7 +84,7 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 .github/workflows/taildesk.yml 只接受手动触发或其他 workflow 调用。在私有仓库 [TailDesk](https://github.com/jasper2332/TailDesk) 的 Actions 中运行 **TailDesk**：先生成桥接文件，执行 Python/Dart 校验和完整界面 kernel 编译，再在 Windows x64、Mac ARM64、Mac Intel 上构建。工作流只上传 Actions ZIP 产物，可另行整理为私有预览版；不使用商业签名证书。
 
-`platform` 可选 `all`、`windows-x64`、`macos-arm64` 或 `macos-x64`，用于单独重建某个平台；默认构建全部。构建脚本固定使用 UTF-8 输出诊断信息，兼容 Windows 默认代码页。
+`platform` 可选 `all`、`windows-x64`、`macos-arm64`、`macos-x64` 或 `android-arm64`，用于单独重建某个平台；默认 `all` 构建三个桌面平台，Android 单独选择。构建脚本固定使用 UTF-8 输出诊断信息，兼容 Windows 默认代码页。
 
 原生 C++ 依赖使用 vcpkg 的 files 二进制缓存，依赖安装成功后立即保存到 Actions 缓存；后续源码编译或打包失败时，可在下次运行复用这些包。
 
@@ -92,7 +94,9 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 ## 当前验证状态与双机验收
 
-已通过 6 项 Dart/Flutter 测试、新模块静态分析和完整 Dart 客户端 kernel 编译。
+已通过 9 项 Dart/Flutter 测试、新模块静态分析和完整 Dart 客户端 kernel 编译。
+
+Android arm64 APK 已构建成功，通过包名、应用名、四个原生库及持久签名检查，四库 ELF 均满足 16KB 对齐。对应源码提交为 `f089322cd3855b43052b82b4b9ac310045897dd0`。[Android 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41966495982/job/127046150247)。手机与 Windows/Mac 的实际连接、画面和输入操作在安装授权后验收。
 
 Mac ARM64 和 Intel 应用均已构建成功，各通过 3 项原生 Rust 测试。两个安装包均通过本机签名、架构和服务文件检查，ARM64 客户端已在实机成功打开界面。[ARM64 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872054)、[Intel 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41607047882/job/125821872009)。
 
@@ -124,6 +128,7 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 | 两端网络 | 两台设备登录 Tailscale，实际记录 direct/relay 和延迟 |
 | Windows → Mac | 打开窗口、键鼠输入、文本剪贴板、多屏切换 |
 | Mac → Windows | 相同操作，并检查 UAC 场景 |
+| Android ↔ Windows/Mac | 分别连接、显示画面、触摸与键鼠操作，停止手机共享后确认被控连接结束 |
 | 无人值守 | 锁屏后重连、注销、服务自动启动、断网恢复 |
 | 重启 | Windows 重启后恢复；Mac 按实际机型、系统和 FileVault 状态单独验证 |
 | 出包 | 对每个平台记录构建命令、退出码和产物路径 |

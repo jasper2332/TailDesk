@@ -77,7 +77,7 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 
 三个平台的完整 ZIP 和 SHA-256 校验值整理在[私有预览版下载页](https://github.com/jasper2332/TailDesk/releases/tag/v0.1.0-preview)，需登录有仓库权限的 GitHub 账号。包中的 Mac 应用名和 Windows 程序名仍分别为 RustDesk.app、rustdesk.exe。
 
-双机互控、锁屏后重连和重启恢复待两台电脑安装登录 Tailscale、完成系统权限和被控服务设置后验收。
+用户已于 2026-11-04 实机确认 Windows → Mac 能够连接并显示桌面，2026-11-05 确认 Mac → Windows 同样正常。键鼠输入、剪贴板、多屏、UAC、锁屏后重连和重启恢复继续按下表验收。
 
 对上游现有文件的修改范围如下；关闭 `tailnet` feature 与 `TAILDESK` define 时沿用上游连接和界面路径。
 

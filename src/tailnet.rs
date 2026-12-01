@@ -180,6 +180,14 @@ pub(crate) async fn start() {
     direct_server(crate::server::new()).await;
 }
 
+#[cfg(all(feature = "tailnet", target_os = "windows"))]
+fn bind_windows_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    // The pinned Mio listener creates an inheritable socket on Windows.
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 #[cfg(feature = "tailnet")]
 async fn direct_server(server: crate::server::ServerPtr) {
     let mut listener = None;
@@ -214,7 +222,11 @@ async fn direct_server(server: crate::server::ServerPtr) {
             listener = None;
             bound_addr = None;
             if let Some(addr) = target {
-                match TcpListener::bind(addr).await {
+                #[cfg(target_os = "windows")]
+                let result = bind_windows_listener(addr);
+                #[cfg(not(target_os = "windows"))]
+                let result = TcpListener::bind(addr).await;
+                match result {
                     Ok(socket) => {
                         listener = Some(socket);
                         bound_addr = Some(addr);
@@ -290,6 +302,20 @@ async fn direct_server(server: crate::server::ServerPtr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "tailnet", target_os = "windows"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_listener_cannot_be_inherited() {
+        use std::os::windows::io::AsRawSocket;
+        use winapi::um::{handleapi::GetHandleInformation, winbase::HANDLE_FLAG_INHERIT};
+
+        let listener = bind_windows_listener((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let mut flags = 0;
+        // Winsock socket handles are valid inputs to GetHandleInformation.
+        let ok = unsafe { GetHandleInformation(listener.as_raw_socket() as _, &mut flags) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
 
     #[test]
     fn tailnet_address_boundaries() {

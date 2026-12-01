@@ -182,10 +182,10 @@ pub(crate) async fn start() {
 
 #[cfg(all(feature = "tailnet", target_os = "windows"))]
 fn bind_windows_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    // The pinned Mio listener creates an inheritable socket on Windows.
-    let listener = std::net::TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    TcpListener::from_std(listener)
+    // TcpSocket creates a non-inheritable Winsock socket; the pinned Mio bind does not.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 #[cfg(feature = "tailnet")]

@@ -1,6 +1,8 @@
 package com.carriez.flutter_hbb
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -9,6 +11,17 @@ import java.net.Inet4Address
 
 internal object TailnetNetwork {
     private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
+
+    fun open(context: Context): Boolean {
+        val intent = context.packageManager.getLaunchIntentForPackage(TAILSCALE_PACKAGE)
+            ?: return false
+        return try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
+    }
 
     @Suppress("DEPRECATION")
     fun ipv4(context: Context): String {

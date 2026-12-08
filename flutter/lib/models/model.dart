@@ -27,6 +27,8 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/tailnet/taildesk_android_network.dart'
+    show isTaildeskReconnectableError;
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
@@ -1004,16 +1006,22 @@ class FfiModel with ChangeNotifier {
     String title,
     String text,
   ) {
-    if (type == 'error' &&
-        title == 'Connection Error' &&
-        text == 'Remote desktop is offline' &&
-        _pi.isSet.isTrue) {
+    final taildeskDrop = const bool.fromEnvironment('TAILDESK') &&
+        _pi.isSet.isTrue &&
+        isTaildeskReconnectableError(type, title, text);
+    if (taildeskDrop ||
+        type == 'error' &&
+            title == 'Connection Error' &&
+            text == 'Remote desktop is offline' &&
+            _pi.isSet.isTrue) {
       // Auto retry for ~30s (server's peer offline threshold) when controlled peer's account changes
       // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
       // The actual wait may exceed 30s (e.g., 20s elapsed + 16s next retry = 36s), which is acceptable
       // since the controlled side reconnects quickly after account changes.
       // Uses time-based check instead of _reconnects count because user can manually retry.
       // https://github.com/rustdesk/rustdesk/discussions/14048
+      // TailDesk: a dropped direct session keeps retrying while Tailscale
+      // re-establishes the path after a network switch or screen lock.
       if (_offlineReconnectStartTime == null) {
         // First offline, record time and start retry
         _offlineReconnectStartTime = DateTime.now();

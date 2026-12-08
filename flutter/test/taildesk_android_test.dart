@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/tailnet/taildesk_android_network.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -67,5 +70,66 @@ void main() {
 
     expect(connected, isFalse);
     expect(find.text('请先打开 Tailscale 并连接同一网络。'), findsOneWidget);
+  });
+
+  testWidgets('connects to a computer by its Tailscale device name',
+      (tester) async {
+    String? connected;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaildeskAndroidConnectForm(
+          localAddress: '100.80.1.1',
+          resolve: (input) async => input == 'ly-1' ? '100.82.7.4' : null,
+          onConnect: (address) async => connected = address,
+        ),
+      ),
+    ));
+
+    await tester.enterText(find.byType(TextField), 'ly-1');
+    await tester.tap(find.text('连接电脑'));
+    await tester.pumpAndSettle();
+
+    expect(connected, '100.82.7.4');
+  });
+
+  test('resolves device names to Tailscale addresses only', () async {
+    var lookups = 0;
+    Future<List<InternetAddress>> lookup(String host) async {
+      lookups++;
+      return [InternetAddress('192.168.1.5'), InternetAddress('100.82.7.4')];
+    }
+
+    expect(await resolveTaildeskTarget('ly-1', lookup: lookup), '100.82.7.4');
+    expect(await resolveTaildeskTarget('123456789', lookup: lookup), isNull);
+    expect(await resolveTaildeskTarget('192.168.1.5', lookup: lookup), isNull);
+    expect(lookups, 1);
+  });
+
+  test('measures latency to an open port and reports a closed one', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((socket) => socket.destroy());
+    final open = await probeTaildesk('127.0.0.1', port: server.port);
+    final port = server.port;
+    await server.close();
+    final closed = await probeTaildesk('127.0.0.1', port: port);
+
+    expect(open.reachable, isTrue);
+    expect(closed.reachable, isFalse);
+    expect(closed.label, '连不上');
+  });
+
+  test('retries a dropped session only for Tailscale direct connections', () {
+    expect(
+        isTaildeskReconnectableError('error', 'Connection Error',
+            'Failed to connect to 100.82.7.4:21118: Please try later'),
+        isTrue);
+    expect(
+        isTaildeskReconnectableError('error', 'Connection Error',
+            'Failed to connect to 192.168.1.5:21118: Please try later'),
+        isFalse);
+    expect(
+        isTaildeskReconnectableError(
+            'error', 'Connection Error', 'Wrong Password'),
+        isFalse);
   });
 }

@@ -33,10 +33,12 @@ Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守�
 安装包及对应源码见 [Android 预览版下载页](https://github.com/jasper2332/TailDesk/releases/tag/v0.2.0-android-preview)，安装 `TailDesk-android-arm64.apk`。手机远控时关闭 Clash 的 VPN，再开启 Tailscale。
 
 1. 手机安装 Tailscale，登录与电脑相同的网络并连接；确认 TailDesk 包含在 VPN 的应用范围中。
-2. 手机控制电脑：在“控制电脑”页输入电脑的 `100.x.x.x` 地址，连接后输入电脑端访问密码。
+2. 手机控制电脑：在“控制电脑”页输入电脑的 `100.x.x.x` 地址或 Tailscale 设备名（如 `ly-1`），连接后输入电脑端访问密码。连过的电脑会出现在列表中，最近一台显示为“继续上次连接”；长按可改备注名或移除。
 3. 电脑控制手机：在手机“共享屏幕”页开启“允许此手机被控制”、设置访问密码，再启动共享服务并按系统提示确认屏幕录制、开启辅助功能。电脑端在“通过地址连接”输入手机显示的 `100.x.x.x` 地址。
 
-现有 Windows/Mac 预览包可直接通过地址连接手机。Android 首版使用手动地址，不依赖手机上的 Tailscale Shell 命令或公共 RustDesk ID。
+现有 Windows/Mac 预览包可直接通过地址连接手机。Android 不依赖手机上的 Tailscale Shell 命令或公共 RustDesk ID：电脑列表复用 RustDesk 最近连接记录中的 `100.x` 条目，设备名通过系统 DNS（Tailscale MagicDNS）解析为 `100.x` 地址。
+
+列表延迟通过对电脑 21118 端口发起 TCP 连接测量，在进入页面、下拉刷新和回到前台时更新；被控端只在登录成功后替换同源旧会话，测量不会打断正在进行的远控。安卓无法读取 Tailscale 的直连/中继状态，延迟较高时仅提示可能经过中继。已建立的会话因切换网络或锁屏断开、重连报“Failed to connect to 100.x:21118”时，TailDesk 构建沿用上游离线重试窗口自动重试约 30 秒。
 
 Android 通过当前应用的活动 VPN 网络读取 `100.64.0.0/10` 内的本机 IPv4，避免使用蜂窝网络的 CGN 地址；同时检查官方 Tailscale 应用是否安装。系统公开 API 不向普通应用提供其他 VPN 的归属 UID，因此需要用户在 Tailscale 中确认连接及应用范围。[Android 网络状态 API](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)
 
@@ -123,7 +125,8 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 | src/server.rs、src/server/connection.rs | 仅 `tailnet` profile 下在连接订阅与销毁时触发同源 IP 旧远程会话替换和注销 |
 | src/tailnet.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址；启用 TCP Keepalive、桌面端关闭接入清理、同端脏连接替换与抗抖动低频 CLI 轮询 |
 | flutter/lib/mobile/pages/home_page.dart、server_page.dart | 仅 Android TailDesk 构建接入专用控制页和手机信息卡，保留原录屏、辅助功能与连接确认流程 |
-| Android MainActivity.kt、MainService.kt | 增加只读 VPN 地址接口，保证共享授权状态对 JNI 后台线程可见 |
+| flutter/lib/models/model.dart | 仅 TailDesk 构建：已建立的 Tailscale 直连会话重连失败时，复用上游离线自动重试窗口 |
+| Android MainActivity.kt、MainService.kt | 增加只读 VPN 地址接口和打开 Tailscale 应用入口，保证共享授权状态对 JNI 后台线程可见 |
 | AndroidManifest.xml、app/build.gradle | 增加 Tailscale 包查询及品牌占位符，TailDesk 构建使用独立包名、Android 6+ 和持久签名 |
 | scripts/taildesk.py、taildesk.yml | 增加 Android 单平台构建、签名、原生库检查与对应源码产物 |
 | README.md、.gitignore | 增加项目入口说明，忽略本地工具链、日志和构建产物 |

@@ -297,6 +297,9 @@ class MainActivity : FlutterActivity() {
                         result.error("tailnet_network_unavailable", "Cannot inspect the VPN network", null)
                     }
                 }
+                "open_tailscale" -> {
+                    result.success(TailnetNetwork.open(activity))
+                }
                 "init_service" -> {
                     Intent(activity, MainService::class.java).also {
                         bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)

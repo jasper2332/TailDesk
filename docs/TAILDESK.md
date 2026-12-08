@@ -20,7 +20,11 @@ macOS 调用 Tailscale 子进程时继承父环境并显式设置 `TAILSCALE_BE_
 
 Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守。Mac 的 Tailscale 图形客户端随用户登录会话运行，普通锁屏与注销、重启后未登录分别验收。[Tailscale 无人值守说明](https://tailscale.com/docs/how-to/run-unattended)
 
-连接卡顿时先看实际网络路径：运行 tailscale ping <对端100.x地址> 或 tailscale status，direct 表示设备直连，relay 表示 Tailscale 中继。先测家里与公司两地线路，再决定默认画质。[官方连接机制](https://tailscale.com/docs/reference/connection-types)
+连接卡顿时先看实际网络路径：首页设备列表会显示直连或默认中继节点，也可点击“探测直连”或运行 `tailscale ping <对端100.x地址>`。若反复掉入海外中继且延迟飙升，通常可按以下零成本步骤排查：[官方连接机制](https://tailscale.com/docs/reference/connection-types)
+
+- **代理软件绕过 Tailscale**：确保 Clash / TUN 放行 `Tailscale` 进程、STUN (`UDP 3478`)、WireGuard (`UDP 41641`) 及 `100.64.0.0/10` / `fd7a:115c:a1e0::/48`，避免 STUN 探测走代理导致 `MappingVariesByDestIP=true` 破坏打洞或锁去欧美节点。
+- **在 Tailscale ACL 屏蔽远端 DERP**：免费版可在 Tailscale 网页后台 Access Controls 的 `derpMap.Regions` 中禁用欧美区域，仅保留 `tok`/`hkg`/`sin` 等亚太中继兜底。
+- **开启双端 IPv6 与路由器 UPnP**：国内家宽和 4G/5G 手机通常具备公网 IPv6，打通后可绕过 IPv4 CGNAT 直连；常驻被控端路由器开启 UPnP/NAT-PMP 也有助于提高 NAT 打洞成功率。
 
 ## Android 使用
 
@@ -116,7 +120,8 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 | src/platform/macos.rs | 该 profile 停用上游后台更新，防止自定义客户端被替换 |
 | flutter/lib/desktop/pages/desktop_home_page.dart | 接入自己的首页，保留原有权限遮罩和授权入口 |
 | flutter/lib/common.dart | 自定义客户端停用上游更新提示 |
-| src/tailnet.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址；停止授权或接入后断开 Android 被控连接，桌面 CLI 路径保留 |
+| src/server.rs、src/server/connection.rs | 仅 `tailnet` profile 下在连接订阅与销毁时触发同源 IP 旧远程会话替换和注销 |
+| src/tailnet.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址；启用 TCP Keepalive、桌面端关闭接入清理、同端脏连接替换与抗抖动低频 CLI 轮询 |
 | flutter/lib/mobile/pages/home_page.dart、server_page.dart | 仅 Android TailDesk 构建接入专用控制页和手机信息卡，保留原录屏、辅助功能与连接确认流程 |
 | Android MainActivity.kt、MainService.kt | 增加只读 VPN 地址接口，保证共享授权状态对 JNI 后台线程可见 |
 | AndroidManifest.xml、app/build.gradle | 增加 Tailscale 包查询及品牌占位符，TailDesk 构建使用独立包名、Android 6+ 和持久签名 |

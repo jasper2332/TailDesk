@@ -2293,6 +2293,8 @@ impl Connection {
                 self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
                 s.try_add_monitor_service(self.display_idx);
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
+                #[cfg(feature = "tailnet")]
+                crate::tailnet::replace_remote_connection(&mut s, self.inner.id(), &self.ip);
             }
         }
     }
@@ -7086,6 +7088,8 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
+            #[cfg(feature = "tailnet")]
+            crate::tailnet::unregister_remote_connection(self.0);
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS
                 .lock()

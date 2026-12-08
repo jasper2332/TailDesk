@@ -508,6 +508,17 @@ impl Server {
         }
     }
 
+    #[cfg(feature = "tailnet")]
+    pub fn close_connection(&mut self, id: i32) {
+        if let Some(c) = self.connections.get_mut(&id) {
+            let mut misc = Misc::new();
+            misc.set_stop_service(true);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            c.send(Arc::new(msg));
+        }
+    }
+
     fn add_service(&mut self, service: Box<dyn Service>) {
         let name = service.name();
         self.services.insert(name, service);

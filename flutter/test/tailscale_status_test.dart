@@ -74,4 +74,64 @@ void main() {
     expect(isTailnetAddress('100.064.0.1'), isFalse);
     expect(isTailnetAddress('100. 64.0.1'), isFalse);
   });
+
+  test('reads peer direct endpoint and relay region', () {
+    final status = TailnetStatus.fromJson({
+      'BackendState': 'Running',
+      'Self': {
+        'HostName': 'home-mac',
+        'TailscaleIPs': ['100.64.0.1'],
+      },
+      'Peer': {
+        'direct-key': {
+          'HostName': 'work-pc',
+          'TailscaleIPs': ['100.80.0.2'],
+          'OS': 'windows',
+          'Online': true,
+          'CurAddr': '112.32.131.201:22328',
+          'Relay': 'tok',
+        },
+        'relay-key': {
+          'HostName': 'phone',
+          'TailscaleIPs': ['100.80.0.3'],
+          'OS': 'android',
+          'Online': true,
+          'CurAddr': '',
+          'Relay': 'hkg',
+        },
+      },
+    });
+
+    final direct = status.peers.firstWhere((d) => d.name == 'work-pc');
+    final relayed = status.peers.firstWhere((d) => d.name == 'phone');
+    expect(direct.isDirect, isTrue);
+    expect(direct.curAddr, '112.32.131.201:22328');
+    expect(direct.relay, 'tok');
+    expect(relayed.isDirect, isFalse);
+    expect(relayed.relay, 'hkg');
+  });
+
+  test('parses direct, relay, and timeout tailscale ping output', () {
+    final direct = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via 112.32.131.201:22328 in 11ms');
+    expect(direct.ok, isTrue);
+    expect(direct.direct, isTrue);
+    expect(direct.via, '112.32.131.201:22328');
+    expect(direct.latency, '11ms');
+    expect(direct.message, '直连 11ms');
+
+    final relay = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via DERP(tok) in 82ms');
+    expect(relay.ok, isTrue);
+    expect(relay.direct, isFalse);
+    expect(relay.via, 'tok');
+    expect(relay.latency, '82ms');
+    expect(relay.message, '中继(tok) 82ms');
+
+    final timeout = TailnetPingResult.parse(
+        'ping "100.82.7.4" timed out\n2026/12/08 11:40:53 no reply');
+    expect(timeout.ok, isFalse);
+    expect(timeout.direct, isFalse);
+    expect(timeout.message, '探测超时（未响应）');
+  });
 }

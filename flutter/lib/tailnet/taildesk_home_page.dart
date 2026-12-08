@@ -36,6 +36,8 @@ class TaildeskHomePage extends StatefulWidget {
 class _TaildeskHomePageState extends State<TaildeskHomePage> {
   TailnetStatus? _status;
   bool _refreshing = false;
+  final Map<String, TailnetPingResult> _pings = {};
+  final Set<String> _probing = {};
   final _address = TextEditingController();
   Timer? _timer;
 
@@ -56,6 +58,18 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
         _refreshing = false;
       });
     }
+  }
+
+  Future<void> _probe(TailnetDevice device) async {
+    if (_probing.contains(device.address)) return;
+    setState(() => _probing.add(device.address));
+    final result = await TailnetStatus.pingPeer(device.address);
+    if (!mounted) return;
+    setState(() {
+      _pings[device.address] = result;
+      _probing.remove(device.address);
+    });
+    await _refresh();
   }
 
   Future<void> _connect(String address) async {
@@ -97,8 +111,9 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
   Widget build(BuildContext context) {
     final status = _status;
     final self = status?.self;
-    final computers = status?.peers.where((device) =>
-            ['windows', 'macos', 'darwin'].contains(device.os.toLowerCase())) ??
+    final devicesList = status?.peers.where((device) =>
+            ['windows', 'macos', 'darwin', 'android', 'linux']
+                .contains(device.os.toLowerCase())) ??
         const <TailnetDevice>[];
     final host = Card(
       child: Padding(
@@ -172,7 +187,7 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
         Row(children: [
           Expanded(
               child:
-                  Text('你的电脑', style: Theme.of(context).textTheme.titleLarge)),
+                  Text('你的设备', style: Theme.of(context).textTheme.titleLarge)),
           TextButton.icon(
             onPressed: _refreshing ? null : _refresh,
             icon: const Icon(Icons.refresh, size: 18),
@@ -187,16 +202,19 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
               child: Text(status?.error ?? '正在读取 Tailscale 状态…'),
             ),
           )
-        else if (computers.isEmpty)
+        else if (devicesList.isEmpty)
           const Card(
             child: Padding(
               padding: EdgeInsets.all(24),
-              child: Text('还没有发现其他电脑。\n请在另一台 Windows 或 Mac 上连接 Tailscale。'),
+              child: Text('还没有发现其他设备。\n请在另一台电脑或手机上连接 Tailscale。'),
             ),
           )
         else
-          ...computers.map((device) => TaildeskDeviceTile(
+          ...devicesList.map((device) => TaildeskDeviceTile(
                 device: device,
+                ping: _pings[device.address],
+                probing: _probing.contains(device.address),
+                onProbe: () => _probe(device),
                 onConnect: () => _connect(device.address),
               )),
         const SizedBox(height: 24),
@@ -261,12 +279,48 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
 class TaildeskDeviceTile extends StatelessWidget {
   final TailnetDevice device;
   final VoidCallback onConnect;
+  final TailnetPingResult? ping;
+  final bool probing;
+  final VoidCallback? onProbe;
 
   const TaildeskDeviceTile({
     super.key,
     required this.device,
     required this.onConnect,
+    this.ping,
+    this.probing = false,
+    this.onProbe,
   });
+
+  IconData _deviceIcon() {
+    switch (device.os.toLowerCase()) {
+      case 'windows':
+        return Icons.desktop_windows_outlined;
+      case 'macos':
+      case 'darwin':
+        return Icons.laptop_mac_outlined;
+      case 'android':
+        return Icons.smartphone_outlined;
+      default:
+        return Icons.computer_outlined;
+    }
+  }
+
+  String _subtitleText() {
+    if (!device.online) {
+      return '${device.address} · 离线';
+    }
+    if (ping != null) {
+      return '${device.address} · ${ping!.message}';
+    }
+    if (device.isDirect) {
+      return '${device.address} · 网络在线 · 直连';
+    }
+    if (device.relay.isNotEmpty) {
+      return '${device.address} · 网络在线 · 默认中继(${device.relay})';
+    }
+    return '${device.address} · 网络在线';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -274,14 +328,23 @@ class TaildeskDeviceTile extends StatelessWidget {
       child: ListTile(
         contentPadding:
             const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        leading: Icon(device.os.toLowerCase() == 'windows'
-            ? Icons.desktop_windows_outlined
-            : Icons.laptop_mac_outlined),
+        leading: Icon(_deviceIcon()),
         title: Text(device.name),
-        subtitle: Text('${device.address} · ${device.online ? "网络在线" : "离线"}'),
-        trailing: FilledButton(
-          onPressed: device.online ? onConnect : null,
-          child: const Text('连接'),
+        subtitle: Text(_subtitleText()),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (device.online && onProbe != null)
+              IconButton(
+                tooltip: '探测直连',
+                onPressed: probing ? null : onProbe,
+                icon: const Icon(Icons.network_ping, size: 18),
+              ),
+            FilledButton(
+              onPressed: device.online ? onConnect : null,
+              child: const Text('连接'),
+            ),
+          ],
         ),
       ),
     );

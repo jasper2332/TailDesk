@@ -1,11 +1,22 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+};
 
 use serde::Deserialize;
 
 #[cfg(all(feature = "tailnet", not(target_os = "android")))]
 use std::{io::ErrorKind, path::PathBuf};
+#[cfg(all(feature = "tailnet", unix))]
+use std::os::unix::io::AsRawFd;
+#[cfg(all(feature = "tailnet", target_os = "windows"))]
+use std::os::windows::io::AsRawSocket;
 #[cfg(feature = "tailnet")]
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 #[cfg(feature = "tailnet")]
 use base::config::keys::OPTION_DIRECT_SERVER;
@@ -15,7 +26,11 @@ use hbb_common::tokio::process::Command;
 use hbb_common::{
     config::{self, option2bool, Config},
     log,
-    tokio::{self, net::TcpListener, time::Instant},
+    tokio::{
+        self,
+        net::{TcpListener, TcpStream},
+        time::Instant,
+    },
 };
 
 pub(crate) fn is_tailnet_ip(ip: IpAddr) -> bool {
@@ -85,10 +100,225 @@ fn cli_candidates() -> Vec<PathBuf> {
     paths
 }
 
+const MAX_TRANSIENT_PROBE_FAILURES: u8 = 3;
 #[cfg(all(feature = "tailnet", not(target_os = "android")))]
-async fn local_ipv4() -> Option<Ipv4Addr> {
-    for executable in cli_candidates() {
-        let mut command = Command::new(executable);
+const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(20);
+#[cfg(all(feature = "tailnet", target_os = "android"))]
+const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(feature = "tailnet")]
+const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalIpProbe {
+    Running(Ipv4Addr),
+    Stopped,
+    TransientError,
+}
+
+#[derive(Default)]
+struct LocalIpTracker {
+    current: Option<Ipv4Addr>,
+    transient_failures: u8,
+}
+
+impl LocalIpTracker {
+    fn apply(&mut self, probe: LocalIpProbe) -> Option<Ipv4Addr> {
+        match probe {
+            LocalIpProbe::Running(ip) => {
+                self.current = Some(ip);
+                self.transient_failures = 0;
+            }
+            LocalIpProbe::Stopped => {
+                self.current = None;
+                self.transient_failures = 0;
+            }
+            LocalIpProbe::TransientError => {
+                self.transient_failures = self.transient_failures.saturating_add(1);
+                if self.transient_failures >= MAX_TRANSIENT_PROBE_FAILURES {
+                    self.current = None;
+                }
+            }
+        }
+        self.current
+    }
+
+    #[cfg(feature = "tailnet")]
+    fn reset(&mut self) {
+        self.current = None;
+        self.transient_failures = 0;
+    }
+
+    #[cfg(feature = "tailnet")]
+    fn has_transient_failures(&self) -> bool {
+        self.transient_failures > 0
+    }
+}
+
+fn take_replaced_connections(
+    active: &mut HashMap<String, Vec<i32>>,
+    peer_ip: &str,
+    new_id: i32,
+) -> Vec<i32> {
+    if peer_ip.is_empty() {
+        return Vec::new();
+    }
+    let replaced = active
+        .get(peer_ip)
+        .map(|ids| ids.iter().copied().filter(|&id| id != new_id).collect())
+        .unwrap_or_default();
+    active.insert(peer_ip.to_owned(), vec![new_id]);
+    replaced
+}
+
+fn remove_connection_id(active: &mut HashMap<String, Vec<i32>>, id: i32) {
+    active.retain(|_, ids| {
+        ids.retain(|&existing| existing != id);
+        !ids.is_empty()
+    });
+}
+
+#[cfg(feature = "tailnet")]
+static ACTIVE_REMOTES: OnceLock<Mutex<HashMap<String, Vec<i32>>>> = OnceLock::new();
+
+#[cfg(feature = "tailnet")]
+fn active_remotes() -> &'static Mutex<HashMap<String, Vec<i32>>> {
+    ACTIVE_REMOTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "tailnet")]
+pub(crate) fn replace_remote_connection(
+    server: &mut crate::server::Server,
+    id: i32,
+    peer_ip: &str,
+) {
+    let replaced = {
+        let mut active = active_remotes().lock().unwrap();
+        take_replaced_connections(&mut active, peer_ip, id)
+    };
+    for old_id in replaced {
+        log::info!("Tailnet replaced stale remote connection #{old_id} from {peer_ip} with #{id}");
+        server.close_connection(old_id);
+    }
+}
+
+#[cfg(feature = "tailnet")]
+pub(crate) fn unregister_remote_connection(id: i32) {
+    let mut active = active_remotes().lock().unwrap();
+    remove_connection_id(&mut active, id);
+}
+
+#[cfg(all(feature = "tailnet", unix))]
+fn set_sockopt_int(
+    fd: hbb_common::libc::c_int,
+    level: hbb_common::libc::c_int,
+    name: hbb_common::libc::c_int,
+    value: hbb_common::libc::c_int,
+) -> std::io::Result<()> {
+    let rc = unsafe {
+        hbb_common::libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&value as *const hbb_common::libc::c_int).cast(),
+            std::mem::size_of::<hbb_common::libc::c_int>() as hbb_common::libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(feature = "tailnet", unix))]
+fn enable_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let fd = stream.as_raw_fd();
+    set_sockopt_int(fd, hbb_common::libc::SOL_SOCKET, hbb_common::libc::SO_KEEPALIVE, 1)?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let idle_opt = hbb_common::libc::TCP_KEEPALIVE;
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let idle_opt = hbb_common::libc::TCP_KEEPIDLE;
+    set_sockopt_int(fd, hbb_common::libc::IPPROTO_TCP, idle_opt, 10)?;
+    set_sockopt_int(fd, hbb_common::libc::IPPROTO_TCP, hbb_common::libc::TCP_KEEPINTVL, 3)?;
+    set_sockopt_int(fd, hbb_common::libc::IPPROTO_TCP, hbb_common::libc::TCP_KEEPCNT, 3)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "tailnet", target_os = "windows"))]
+fn enable_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    use std::ffi::c_void;
+
+    const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+    const SOCKET_ERROR: i32 = -1;
+
+    #[repr(C)]
+    struct TcpKeepalive {
+        onoff: u32,
+        keepalivetime: u32,
+        keepaliveinterval: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *mut c_void,
+        ) -> i32;
+    }
+
+    let mut keepalive = TcpKeepalive {
+        onoff: 1,
+        keepalivetime: 10_000,
+        keepaliveinterval: 2_000,
+    };
+    let mut returned = 0u32;
+    let rc = unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as usize,
+            SIO_KEEPALIVE_VALS,
+            (&mut keepalive as *mut TcpKeepalive).cast(),
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == SOCKET_ERROR {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+async fn local_ipv4(cached_cli: &mut Option<PathBuf>) -> LocalIpProbe {
+    let mut candidates = Vec::new();
+    if let Some(cached) = cached_cli.clone() {
+        candidates.push(cached);
+    }
+    for path in cli_candidates() {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    let mut saw_transient = false;
+    for executable in candidates {
+        if executable.components().count() > 1 && !executable.is_file() {
+            if cached_cli.as_ref() == Some(&executable) {
+                *cached_cli = None;
+            }
+            continue;
+        }
+        let mut command = Command::new(&executable);
         command.args(["status", "--json"]).kill_on_drop(true);
         #[cfg(target_os = "macos")]
         command.env("TAILSCALE_BE_CLI", "1");
@@ -96,49 +326,63 @@ async fn local_ipv4() -> Option<Ipv4Addr> {
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         match tokio::time::timeout(Duration::from_secs(3), command.output()).await {
             Ok(Ok(output)) if output.status.success() => match status_ipv4(&output.stdout) {
-                Ok(ip) => return ip,
+                Ok(Some(ip)) => {
+                    *cached_cli = Some(executable);
+                    return LocalIpProbe::Running(ip);
+                }
+                Ok(None) => {
+                    *cached_cli = Some(executable);
+                    return LocalIpProbe::Stopped;
+                }
                 Err(err) => {
+                    saw_transient = true;
                     hbb_common::throttled_log!(
                         Duration::from_secs(30),
                         warn,
                         "Invalid Tailscale status: {err}"
                     );
-                    continue;
                 }
             },
-            Ok(Err(err)) if err.kind() == ErrorKind::NotFound => continue,
+            Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
+                if cached_cli.as_ref() == Some(&executable) {
+                    *cached_cli = None;
+                }
+            }
             Ok(Ok(_)) => {
+                saw_transient = true;
                 hbb_common::throttled_log!(
                     Duration::from_secs(30),
                     warn,
                     "Tailscale status command failed"
                 );
-                continue;
             }
             Ok(Err(err)) => {
+                saw_transient = true;
                 hbb_common::throttled_log!(
                     Duration::from_secs(30),
                     warn,
                     "Cannot run Tailscale: {err}"
                 );
-                continue;
             }
             Err(_) => {
+                saw_transient = true;
                 hbb_common::throttled_log!(
                     Duration::from_secs(30),
                     warn,
                     "Tailscale status command timed out"
                 );
-                continue;
             }
         }
+    }
+    if saw_transient {
+        return LocalIpProbe::TransientError;
     }
     hbb_common::throttled_log!(
         Duration::from_secs(30),
         warn,
         "Waiting for the Tailscale CLI to be installed"
     );
-    None
+    LocalIpProbe::Stopped
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -150,20 +394,20 @@ fn android_ipv4(address: &str) -> Option<Ipv4Addr> {
 }
 
 #[cfg(all(feature = "tailnet", target_os = "android"))]
-async fn local_ipv4() -> Option<Ipv4Addr> {
+async fn local_ipv4() -> LocalIpProbe {
     match tokio::task::spawn_blocking(|| {
         scrap::android::call_main_service_get_by_name("tailnet-ipv4")
     })
     .await
     {
-        Ok(Ok(address)) => android_ipv4(&address),
+        Ok(Ok(address)) => android_ipv4(&address).map_or(LocalIpProbe::Stopped, LocalIpProbe::Running),
         result => {
             hbb_common::throttled_log!(
                 Duration::from_secs(30),
                 warn,
                 "Cannot read Android VPN address: {result:?}"
             );
-            None
+            LocalIpProbe::TransientError
         }
     }
 }
@@ -192,33 +436,40 @@ fn bind_windows_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 async fn direct_server(server: crate::server::ServerPtr) {
     let mut listener = None;
     let mut bound_addr = None;
-    let mut local_ip = None;
+    let mut tracker = LocalIpTracker::default();
     let mut next_check = Instant::now();
+    #[cfg(not(target_os = "android"))]
+    let mut cached_cli = None;
     loop {
         let service_stopped = option2bool("stop-service", &Config::get_option("stop-service"));
-        if service_stopped {
-            server.write().unwrap().close_connections();
-        }
         let enabled = option2bool(
             OPTION_DIRECT_SERVER,
             &Config::get_option(OPTION_DIRECT_SERVER),
         ) && !service_stopped;
-        if enabled && Instant::now() >= next_check {
-            local_ip = local_ipv4().await;
-            next_check = Instant::now() + Duration::from_secs(5);
-        }
-        #[cfg(target_os = "android")]
-        if !service_stopped && (!enabled || local_ip.is_none()) {
-            server.write().unwrap().close_connections();
+        let checked = enabled && Instant::now() >= next_check;
+        if checked {
+            #[cfg(not(target_os = "android"))]
+            let probe = local_ipv4(&mut cached_cli).await;
+            #[cfg(target_os = "android")]
+            let probe = local_ipv4().await;
+            tracker.apply(probe);
         }
         let target = if enabled {
-            local_ip.map(|ip| SocketAddr::new(IpAddr::V4(ip), 21118))
+            tracker
+                .current
+                .map(|ip| SocketAddr::new(IpAddr::V4(ip), 21118))
         } else {
-            local_ip = None;
+            tracker.reset();
             next_check = Instant::now();
             None
         };
+        if !enabled {
+            server.write().unwrap().close_connections();
+        }
         if target != bound_addr {
+            if bound_addr.is_some() {
+                server.write().unwrap().close_connections();
+            }
             listener = None;
             bound_addr = None;
             if let Some(addr) = target {
@@ -242,6 +493,14 @@ async fn direct_server(server: crate::server::ServerPtr) {
                 }
             }
         }
+        if checked {
+            let interval = if listener.is_some() && !tracker.has_transient_failures() {
+                STEADY_POLL_INTERVAL
+            } else {
+                RECOVERY_POLL_INTERVAL
+            };
+            next_check = Instant::now() + interval;
+        }
         if let Some(socket) = listener.as_ref() {
             match tokio::time::timeout(Duration::from_secs(1), socket.accept()).await {
                 Ok(Ok((stream, peer))) => {
@@ -262,6 +521,9 @@ async fn direct_server(server: crate::server::ServerPtr) {
                     };
                     if let Err(err) = stream.set_nodelay(true) {
                         log::trace!("Cannot enable TCP_NODELAY: {err}");
+                    }
+                    if let Err(err) = enable_tcp_keepalive(&stream) {
+                        log::trace!("Cannot enable TCP keepalive: {err}");
                     }
                     let server = server.clone();
                     tokio::spawn(async move {
@@ -290,6 +552,7 @@ async fn direct_server(server: crate::server::ServerPtr) {
                     );
                     listener = None;
                     bound_addr = None;
+                    next_check = Instant::now();
                 }
                 Err(_) => {}
             }
@@ -315,6 +578,69 @@ mod tests {
         let ok = unsafe { GetHandleInformation(listener.as_raw_socket() as _, &mut flags) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
         assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+
+    #[cfg(all(feature = "tailnet", any(unix, target_os = "windows")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepted_stream_enables_tcp_keepalive() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (stream, _) = listener.accept().await.unwrap();
+        let _client_stream = client.await.unwrap();
+        enable_tcp_keepalive(&stream).unwrap();
+        #[cfg(unix)]
+        {
+            let mut val: hbb_common::libc::c_int = 0;
+            let mut len = std::mem::size_of::<hbb_common::libc::c_int>()
+                as hbb_common::libc::socklen_t;
+            let rc = unsafe {
+                hbb_common::libc::getsockopt(
+                    stream.as_raw_fd(),
+                    hbb_common::libc::SOL_SOCKET,
+                    hbb_common::libc::SO_KEEPALIVE,
+                    (&mut val as *mut hbb_common::libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            assert_ne!(val, 0);
+        }
+    }
+
+    #[test]
+    fn stale_remote_connections_are_replaced_per_peer_ip() {
+        let mut active = HashMap::new();
+        assert!(take_replaced_connections(&mut active, "100.82.7.4", 10).is_empty());
+        assert_eq!(
+            take_replaced_connections(&mut active, "100.82.7.4", 11),
+            vec![10]
+        );
+        assert!(take_replaced_connections(&mut active, "100.99.80.7", 20).is_empty());
+        assert_eq!(
+            take_replaced_connections(&mut active, "100.82.7.4", 11),
+            Vec::<i32>::new()
+        );
+        remove_connection_id(&mut active, 11);
+        assert!(take_replaced_connections(&mut active, "100.82.7.4", 12).is_empty());
+        assert_eq!(active.get("100.99.80.7"), Some(&vec![20]));
+    }
+
+    #[test]
+    fn transient_probe_errors_preserve_listener_until_threshold() {
+        let mut tracker = LocalIpTracker::default();
+        let ip = Ipv4Addr::new(100, 70, 252, 34);
+        assert_eq!(tracker.apply(LocalIpProbe::Running(ip)), Some(ip));
+        assert_eq!(tracker.apply(LocalIpProbe::TransientError), Some(ip));
+        assert_eq!(tracker.apply(LocalIpProbe::TransientError), Some(ip));
+        assert_eq!(tracker.apply(LocalIpProbe::Running(ip)), Some(ip));
+        for _ in 0..(MAX_TRANSIENT_PROBE_FAILURES - 1) {
+            assert_eq!(tracker.apply(LocalIpProbe::TransientError), Some(ip));
+        }
+        assert_eq!(tracker.apply(LocalIpProbe::TransientError), None);
+
+        assert_eq!(tracker.apply(LocalIpProbe::Running(ip)), Some(ip));
+        assert_eq!(tracker.apply(LocalIpProbe::Stopped), None);
     }
 
     #[test]

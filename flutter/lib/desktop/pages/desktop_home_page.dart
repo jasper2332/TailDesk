@@ -44,6 +44,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var systemError = '';
   StreamSubscription? _uniLinksSubscription;
   var svcStopped = false.obs;
+  bool _taildeskHosting = false;
   var watchIsCanScreenRecording = false;
   var watchIsProcessTrust = false;
   var watchIsInputMonitoring = false;
@@ -63,11 +64,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       return _buildBlock(
           child: TaildeskHomePage(
         onConnect: (address) async => await connect(context, address),
-        hostingEnabled: mainGetBoolOptionSync(kOptionDirectServer),
+        hostingEnabled: _taildeskHosting,
         serviceStopped: svcStopped.value,
         onHostingChanged: (enabled) async {
           await mainSetBoolOption(kOptionDirectServer, enabled);
-          if (mounted) setState(() {});
+          if (mounted) {
+            setState(() => _taildeskHosting = enabled);
+          }
         },
         onSetPassword: () => setPasswordDialog(),
         onSecurity: () => DesktopTabPage.onAddSetting(
@@ -717,12 +720,21 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    _taildeskHosting =
+        isTaildesk ? mainGetBoolOptionSync(kOptionDirectServer) : false;
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();
       if (systemError != error) {
         systemError = error;
         setState(() {});
+      }
+      if (isTaildesk) {
+        final hosting = await mainGetBoolOption(kOptionDirectServer);
+        if (hosting != _taildeskHosting) {
+          _taildeskHosting = hosting;
+          setState(() {});
+        }
       }
       final v = await mainGetBoolOption(kOptionStopService);
       if (v != svcStopped.value) {

@@ -22,6 +22,8 @@ class TailnetDevice {
   final String address;
   final String os;
   final bool online;
+  final String curAddr;
+  final String relay;
 
   const TailnetDevice({
     required this.id,
@@ -29,8 +31,75 @@ class TailnetDevice {
     required this.address,
     required this.os,
     required this.online,
+    this.curAddr = '',
+    this.relay = '',
   });
+
+  bool get isDirect => curAddr.isNotEmpty;
 }
+
+class TailnetPingResult {
+  final bool ok;
+  final bool direct;
+  final String via;
+  final String? latency;
+  final String message;
+
+  const TailnetPingResult({
+    required this.ok,
+    required this.direct,
+    required this.via,
+    this.latency,
+    required this.message,
+  });
+
+  factory TailnetPingResult.parse(String output) {
+    final match = RegExp(
+      r'pong\s+from\s+.+?\s+via\s+(\S+)\s+in\s+(\S+)',
+      caseSensitive: false,
+    ).firstMatch(output);
+    if (match == null) {
+      return const TailnetPingResult(
+        ok: false,
+        direct: false,
+        via: '',
+        message: '探测超时（未响应）',
+      );
+    }
+    final via = match.group(1)!;
+    final latency = match.group(2)!;
+    final derp = RegExp(r'^DERP\(([^)]+)\)$', caseSensitive: false).firstMatch(via);
+    if (derp != null) {
+      final region = derp.group(1)!;
+      return TailnetPingResult(
+        ok: true,
+        direct: false,
+        via: region,
+        latency: latency,
+        message: '中继($region) $latency',
+      );
+    }
+    return TailnetPingResult(
+      ok: true,
+      direct: true,
+      via: via,
+      latency: latency,
+      message: '直连 $latency',
+    );
+  }
+}
+
+List<String> _cliCandidates() => <String>[
+      if (Platform.isMacOS) ...[
+        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+        '/opt/homebrew/bin/tailscale',
+        '/usr/local/bin/tailscale',
+      ],
+      if (Platform.isWindows)
+        '${Platform.environment['ProgramFiles'] ?? r'C:\Program Files'}'
+            r'\Tailscale\tailscale.exe',
+      'tailscale',
+    ];
 
 class TailnetStatus {
   final String backendState;
@@ -83,17 +152,7 @@ class TailnetStatus {
   }
 
   static Future<TailnetStatus> load() async {
-    final candidates = <String>[
-      if (Platform.isMacOS) ...[
-        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-        '/opt/homebrew/bin/tailscale',
-        '/usr/local/bin/tailscale',
-      ],
-      if (Platform.isWindows)
-        '${Platform.environment['ProgramFiles'] ?? r'C:\Program Files'}'
-            r'\Tailscale\tailscale.exe',
-      'tailscale',
-    ];
+    final candidates = _cliCandidates();
     TailnetStatus? failure;
     for (final executable in candidates) {
       try {
@@ -142,6 +201,56 @@ class TailnetStatus {
           error: '未找到可用的 Tailscale 命令，请先安装并登录 Tailscale，然后刷新。',
         );
   }
+
+  static Future<TailnetPingResult> pingPeer(String address) async {
+    if (!isTailnetAddress(address)) {
+      return const TailnetPingResult(
+        ok: false,
+        direct: false,
+        via: '',
+        message: '无效的 Tailscale 地址',
+      );
+    }
+    for (final executable in _cliCandidates()) {
+      try {
+        final process = await Process.start(
+            executable, ['ping', '-c', '1', '--timeout=3s', address],
+            environment:
+                Platform.isMacOS ? const {'TAILSCALE_BE_CLI': '1'} : null);
+        final outputFuture = process.stdout.transform(utf8.decoder).join();
+        final stderrFuture = process.stderr.transform(utf8.decoder).join();
+        try {
+          final result = await Future.wait<Object?>([
+            outputFuture,
+            stderrFuture,
+            process.exitCode,
+          ]).timeout(const Duration(seconds: 5));
+          final combined = '${result[0]}\n${result[1]}';
+          final parsed = TailnetPingResult.parse(combined);
+          if (parsed.ok || result[2] != 0) {
+            return parsed;
+          }
+          return parsed;
+        } on TimeoutException {
+          process.kill();
+          return const TailnetPingResult(
+            ok: false,
+            direct: false,
+            via: '',
+            message: '探测超时（未响应）',
+          );
+        }
+      } on ProcessException {
+        continue;
+      }
+    }
+    return const TailnetPingResult(
+      ok: false,
+      direct: false,
+      via: '',
+      message: '未找到 Tailscale 命令',
+    );
+  }
 }
 
 TailnetDevice? _device(dynamic json, [String fallbackId = '']) {
@@ -165,5 +274,7 @@ TailnetDevice? _device(dynamic json, [String fallbackId = '']) {
     address: address,
     os: json['OS'] is String ? json['OS'] : '',
     online: json['Online'] == true,
+    curAddr: json['CurAddr'] is String ? json['CurAddr'] : '',
+    relay: json['Relay'] is String ? json['Relay'] : '',
   );
 }

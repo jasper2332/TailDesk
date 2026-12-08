@@ -72,4 +72,46 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('shows android icon, path status, and triggers ping probe',
+      (tester) async {
+    var probed = false;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+      body: Column(
+        children: [
+          TaildeskDeviceTile(
+            device: const TailnetDevice(
+              id: 'phone',
+              name: 'xiaomi-15',
+              address: '100.99.80.7',
+              os: 'android',
+              online: true,
+              relay: 'hkg',
+            ),
+            onProbe: () => probed = true,
+            onConnect: () {},
+          ),
+          TaildeskDeviceTile(
+            device: const TailnetDevice(
+              id: 'pc',
+              name: 'work-pc',
+              address: '100.82.7.4',
+              os: 'windows',
+              online: true,
+              curAddr: '112.32.131.201:22328',
+            ),
+            onConnect: () {},
+          ),
+        ],
+      ),
+    )));
+
+    expect(find.byIcon(Icons.smartphone_outlined), findsOneWidget);
+    expect(find.text('100.99.80.7 · 网络在线 · 默认中继(hkg)'), findsOneWidget);
+    expect(find.text('100.82.7.4 · 网络在线 · 直连'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('探测直连'));
+    expect(probed, isTrue);
+  });
 }

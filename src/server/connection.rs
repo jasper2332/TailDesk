@@ -390,6 +390,8 @@ pub struct Connection {
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+    tailnet_peer: Option<SocketAddr>,
     // by peer
     ip: String,
     // by peer
@@ -533,6 +535,8 @@ impl Connection {
         unauthorized: UnauthorizedID,
     ) {
         let super::ConnectionMeta {
+            #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+            tailnet_peer,
             control_permissions,
             controlled_context,
         } = meta;
@@ -608,6 +612,8 @@ impl Connection {
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
+            #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+            tailnet_peer,
             ip: "".to_owned(),
             disable_audio: false,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -3064,7 +3070,21 @@ impl Connection {
                         .await;
                 }
                 return true;
-            } else if self.is_recent_session(false) {
+            }
+            let skip_password = self.is_recent_session(false);
+            #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+            let skip_password = match self.tailnet_peer {
+                Some(peer)
+                    if !skip_password && crate::tailnet::is_trusted_tailnet_owner(peer).await =>
+                {
+                    if !self.check_failure(0).await.1 {
+                        return true;
+                    }
+                    true
+                }
+                _ => skip_password,
+            };
+            if skip_password {
                 if !self.send_logon_response_and_keep_alive().await {
                     return false;
                 }

@@ -493,6 +493,26 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_image_quality(&self, value: String) {
+        // Restoring "custom" must also send its saved bitrate and frame rate
+        // to the encoder. Normally the custom-quality dialog performs this step.
+        #[cfg(all(
+            feature = "tailnet",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        if value == "custom" {
+            let (quality_msg, fps_msg) = {
+                let mut lc = self.lc.write().unwrap();
+                let quality = lc.custom_image_quality.first().copied().unwrap_or(50);
+                let fps = lc.get_option("custom-fps").parse().unwrap_or(30);
+                (
+                    lc.save_custom_image_quality(quality),
+                    lc.set_custom_fps(fps, false),
+                )
+            };
+            self.send(Data::Message(quality_msg));
+            self.send(Data::Message(fps_msg));
+            return;
+        }
         let msg = self.lc.write().unwrap().save_image_quality(value.clone());
         if let Some(msg) = msg {
             self.send(Data::Message(msg));

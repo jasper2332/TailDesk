@@ -27,6 +27,8 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/tailnet/taildesk_session_path.dart';
+import 'package:flutter_hbb/tailnet/tailscale_status.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_network.dart'
     show isTaildeskReconnectableError;
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -890,7 +892,16 @@ class FfiModel with ChangeNotifier {
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
-    final type = evt['type'];
+    final tailnetAddress = const bool.fromEnvironment('TAILDESK')
+        ? taildeskPeerAddress(peerId)
+        : null;
+    final rawType = evt['type'];
+    final type = tailnetAddress != null &&
+            _pi.isSet.isTrue &&
+            (rawType == 'relay-hint' || rawType == 'relay-hint2')
+        ? 'error'
+        : rawType;
+    if (tailnetAddress != null) _timer?.cancel();
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
@@ -965,13 +976,14 @@ class FfiModel with ChangeNotifier {
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
+      final hasRetry = tailnetAddress == null && evt['hasRetry'] == 'true';
       showPrivacyFailedDialog(
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
-        hasRetry = shouldAutoRetryOnOffline(type, title, text);
+      if (tailnetAddress != null || !hasRetry) {
+        hasRetry = shouldAutoRetryOnOffline(type, title, text,
+            tailnetAddress: tailnetAddress);
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
@@ -1004,11 +1016,12 @@ class FfiModel with ChangeNotifier {
   bool shouldAutoRetryOnOffline(
     String type,
     String title,
-    String text,
-  ) {
-    final taildeskDrop = const bool.fromEnvironment('TAILDESK') &&
+    String text, {
+    String? tailnetAddress,
+  }) {
+    final taildeskDrop = tailnetAddress != null &&
         _pi.isSet.isTrue &&
-        isTaildeskReconnectableError(type, title, text);
+        isTaildeskReconnectableError(type, title, text, peerId: tailnetAddress);
     if (taildeskDrop ||
         type == 'error' &&
             title == 'Connection Error' &&
@@ -1029,7 +1042,8 @@ class FfiModel with ChangeNotifier {
       } else {
         final elapsed =
             DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
-        if (elapsed < 30) {
+        final window = tailnetAddress != null ? 60 : 30;
+        if (elapsed < window) {
           return true;
         }
       }
@@ -1072,6 +1086,16 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    final warmUpAddress = const bool.fromEnvironment('TAILDESK') &&
+            _offlineReconnectStartTime != null
+        ? taildeskPeerAddress(parent.target?.id ?? '')
+        : null;
+    var retryDelay = _reconnects;
+    if (warmUpAddress != null && hasRetry) {
+      final elapsed =
+          DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
+      retryDelay = min(retryDelay, max(0, 60 - elapsed));
+    }
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
@@ -1095,12 +1119,15 @@ class FfiModel with ChangeNotifier {
       msgBox(sessionId, type, title, text, link, dialogManager,
           hasCancel: hasCancel,
           reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null,
+          reconnectTimeout: hasRetry ? retryDelay : null,
           onSubmit: onSubmit);
     }
     _timer?.cancel();
     if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
+      _timer = Timer(Duration(seconds: retryDelay), () {
+        if (warmUpAddress != null && isDesktop) {
+          unawaited(TailnetStatus.warmUpPeer(warmUpAddress));
+        }
         reconnect(dialogManager, sessionId, false);
       });
       _reconnects *= 2;
@@ -4056,6 +4083,7 @@ class FFI {
   late final GroupModel groupModel; // global
   late final UserModel userModel; // global
   late final PeerTabModel peerTabModel; // global
+  TaildeskSessionPathController? taildeskPath;
   late final QualityMonitorModel qualityMonitorModel; // session
   late final RecordingModel recordingModel; // session
   late final InputModel inputModel; // session

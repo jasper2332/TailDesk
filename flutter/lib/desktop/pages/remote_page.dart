@@ -9,6 +9,8 @@ import 'package:provider/provider.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
+import '../../tailnet/taildesk_session_path.dart';
+import '../../tailnet/tailscale_status.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
@@ -149,6 +151,18 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    final peerAddress = const bool.fromEnvironment('TAILDESK') && isDesktop
+        ? taildeskPeerAddress(widget.id)
+        : null;
+    if (peerAddress != null) {
+      _ffi.taildeskPath = TaildeskSessionPathController(
+        peerAddress: peerAddress,
+        getImageQuality: () =>
+            bind.sessionGetImageQuality(sessionId: sessionId),
+        setImageQuality: (value) =>
+            bind.sessionSetImageQuality(sessionId: sessionId, value: value),
+      );
+    }
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -158,6 +172,7 @@ class _RemotePageState extends State<RemotePage>
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (const bool.fromEnvironment('TAILDESK')) _ffi.taildeskPath?.start();
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
@@ -649,6 +664,8 @@ class _RemotePageState extends State<RemotePage>
 
   @override
   Future<void> dispose() async {
+    final path = _ffi.taildeskPath;
+    final finishPath = path?.finish();
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
 
     // https://github.com/flutter/flutter/issues/64935
@@ -686,6 +703,11 @@ class _RemotePageState extends State<RemotePage>
     _rawKeyFocusNode.dispose();
     if (closeSession) {
       clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
+    }
+    if (finishPath != null) {
+      await finishPath;
+      path?.dispose();
+      _ffi.taildeskPath = null;
     }
     await _ffi.close(closeSession: closeSession);
     _timer?.cancel();
@@ -1009,6 +1031,24 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    final path = _ffi.taildeskPath;
+    if (path != null) {
+      paints.add(Positioned(
+        left: 10,
+        top: 10,
+        child: ListenableBuilder(
+          listenable: path,
+          builder: (context, _) => path.path == TaildeskPath.relay
+              ? ActionChip(
+                  label: Text(path.rebindInProgress
+                      ? '${path.label} · 打洞中…'
+                      : '${path.label} · 重新打洞'),
+                  onPressed: path.rebindInProgress ? null : path.triggerRebind,
+                )
+              : const SizedBox.shrink(),
+        ),
+      ));
+    }
     return Stack(
       children: paints,
     );

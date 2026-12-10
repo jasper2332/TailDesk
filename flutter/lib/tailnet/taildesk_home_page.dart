@@ -14,6 +14,8 @@ class TaildeskHomePage extends StatefulWidget {
   final VoidCallback onSecurity;
   final VoidCallback onStartService;
   final bool hostingEnabled;
+  final bool trustOwner;
+  final Future<void> Function(bool) onTrustOwnerChanged;
   final bool serviceStopped;
   final Widget setupHelp;
 
@@ -25,6 +27,8 @@ class TaildeskHomePage extends StatefulWidget {
     required this.onSecurity,
     required this.onStartService,
     required this.hostingEnabled,
+    required this.trustOwner,
+    required this.onTrustOwnerChanged,
     required this.serviceStopped,
     required this.setupHelp,
   });
@@ -162,8 +166,23 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
                 }
               },
             ),
-            const Text('仅通过 Tailscale 接入，保留访问密码和本机同意验证。',
-                style: TextStyle(fontSize: 12)),
+            if (isTaildesk)
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('同账号 Tailscale 设备免密接入'),
+                subtitle: const Text(
+                    '本机通过 Tailscale WhoIs 校验同一账号的自有设备，拒绝标签与共享节点。仅在开启被控接入时可用。'),
+                value: widget.trustOwner,
+                onChanged: widget.hostingEnabled && !widget.serviceStopped
+                    ? (value) async {
+                        try {
+                          await widget.onTrustOwnerChanged(value);
+                        } catch (_) {
+                          _message('修改免密接入设置失败。');
+                        }
+                      }
+                    : null,
+              ),
             if (widget.serviceStopped) ...[
               const SizedBox(height: 12),
               const Text('远控服务已停止'),
@@ -246,7 +265,7 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
           label: const Text('连接电脑'),
         ),
         const SizedBox(height: 16),
-        const Text('对方需开启被控接入。连接后会请求访问密码或本机确认。',
+        const Text('对方需开启被控接入。接入验证由对方电脑的安全设置决定。',
             style: TextStyle(fontSize: 12)),
       ],
     );

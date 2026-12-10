@@ -51,6 +51,67 @@ pub(crate) fn validate_peer(peer: &str) -> hbb_common::ResultType<()> {
 }
 
 #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+const TRUST_TAILNET_OWNER: &str = "trust-tailnet-owner";
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+fn trust_enabled(value: &str) -> bool {
+    // Generic option2bool treats an unset, unrecognised key as enabled.
+    value == "Y" && option2bool(TRUST_TAILNET_OWNER, value)
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+fn owner_login_enabled() -> bool {
+    use hbb_common::password_security::{approve_mode, ApproveMode};
+    trust_enabled(&Config::get_option(TRUST_TAILNET_OWNER))
+        && option2bool(
+            OPTION_DIRECT_SERVER,
+            &Config::get_option(OPTION_DIRECT_SERVER),
+        )
+        && !option2bool("stop-service", &Config::get_option("stop-service"))
+        && approve_mode() != ApproveMode::Click
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+fn is_same_owner_peer(status: &Status, whois: &localapi::Whois) -> bool {
+    let Some(local) = &status.self_node else {
+        return false;
+    };
+    let node = &whois.node;
+    status.backend_state == "Running"
+        && !local.id.is_empty()
+        && local.tags.as_deref().unwrap_or_default().is_empty()
+        && local.user_id != 0
+        && node.user == local.user_id
+        && node.id != 0
+        && !node.stable_id.is_empty()
+        && node.stable_id != local.id
+        && node.tags.as_deref().unwrap_or_default().is_empty()
+        && node.sharer == 0
+        && !node.hostinfo.as_ref().is_some_and(|host| host.sharee_node)
+        && !node.name.is_empty()
+        && !whois.user_profile.login_name.is_empty()
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+pub(crate) async fn is_trusted_tailnet_owner(peer_addr: SocketAddr) -> bool {
+    if !is_tailnet_ip(peer_addr.ip()) || !owner_login_enabled() {
+        return false;
+    }
+    let check = async { tokio::try_join!(localapi::fetch_status(), localapi::whois(peer_addr)) };
+    if let Ok(Ok((status, whois))) = tokio::time::timeout(Duration::from_secs(4), check).await {
+        if is_same_owner_peer(&status, &whois) && owner_login_enabled() {
+            log::info!(
+                "TailDesk owner identity verified: peer={peer_addr}, node={:?}, login={:?}",
+                whois.node.name,
+                whois.user_profile.login_name
+            );
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
 fn status_ipv4(status: &Status) -> Option<Ipv4Addr> {
     if status.backend_state != "Running" {
         return None;
@@ -578,7 +639,11 @@ async fn direct_server(server: crate::server::ServerPtr) {
                             hbb_common::Stream::from(stream, local_addr),
                             peer,
                             false,
-                            crate::server::ConnectionMeta::default(),
+                            crate::server::ConnectionMeta {
+                                #[cfg(not(target_os = "android"))]
+                                tailnet_peer: Some(peer),
+                                ..Default::default()
+                            },
                         )
                         .await
                         {
@@ -611,6 +676,52 @@ async fn direct_server(server: crate::server::ServerPtr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+    #[test]
+    fn owner_trust_requires_explicit_opt_in_and_a_personal_peer() {
+        use serde_json::{json, Value};
+        assert!(trust_enabled("Y"));
+        for value in ["", "N", "true", "1"] {
+            assert!(!trust_enabled(value));
+        }
+        let status = json!({"BackendState":"Running","Self":{"ID":"host","UserID":42}});
+        let whois = json!({"Node":{"ID":7,"StableID":"peer","User":42,"Name":"pc."},
+                           "UserProfile":{"LoginName":"owner@example.org"}});
+        let allowed = |status: &Value, whois: &Value| {
+            let status = serde_json::from_value(status.clone());
+            let whois = serde_json::from_value(whois.clone());
+            matches!((status, whois), (Ok(status), Ok(whois)) if is_same_owner_peer(&status, &whois))
+        };
+        assert!(allowed(&status, &whois));
+        for (field, value) in [
+            ("User", json!(19)),
+            ("User", json!(0)),
+            ("StableID", json!("host")),
+            ("StableID", json!("")),
+            ("Name", Value::Null),
+            ("Tags", json!(["tag:lab"])),
+            ("Sharer", json!(42)),
+            ("Hostinfo", json!({"ShareeNode":true})),
+        ] {
+            let mut peer = whois.clone();
+            peer["Node"][field] = value;
+            assert!(!allowed(&status, &peer), "{field}");
+        }
+        let mut zero = whois.clone();
+        zero["Node"]["User"] = json!(0);
+        let mut host = status.clone();
+        host["Self"]["UserID"] = json!(0);
+        assert!(!allowed(&host, &zero));
+        for host in [
+            json!({"BackendState":"Stopped","Self":{"ID":"host","UserID":42}}),
+            json!({"BackendState":"Running","Self":null}),
+            json!({"BackendState":"Running","Self":{"ID":"host","UserID":42,"Tags":["tag:host"]}}),
+            json!({"BackendState":"Running","Self":{"ID":"","UserID":42}}),
+        ] {
+            assert!(!allowed(&host, &whois));
+        }
+    }
 
     #[cfg(all(feature = "tailnet", target_os = "windows"))]
     #[tokio::test(flavor = "current_thread")]

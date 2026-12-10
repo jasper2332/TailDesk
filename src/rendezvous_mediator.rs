@@ -44,6 +44,8 @@ fn connection_meta(
     controlled_context: Option<ControlledContext>,
 ) -> ConnectionMeta {
     ConnectionMeta {
+        #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+        tailnet_peer: None,
         control_permissions,
         controlled_context,
     }

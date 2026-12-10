@@ -1618,6 +1618,8 @@ bool option2bool(String option, String value) {
   if (option.startsWith("enable-")) {
     res = value != "N";
   } else if (option.startsWith("allow-") ||
+      (const bool.fromEnvironment('TAILDESK') &&
+          option == kOptionTrustTailnetOwner) ||
       option == kOptionStopService ||
       option == kOptionDirectServer ||
       option == kOptionForceAlwaysRelay) {

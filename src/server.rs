@@ -88,6 +88,8 @@ type ConnMap = HashMap<i32, ConnInner>;
 
 #[derive(Clone, Default)]
 pub struct ConnectionMeta {
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+    pub tailnet_peer: Option<SocketAddr>,
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
 }

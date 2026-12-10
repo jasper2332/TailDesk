@@ -45,6 +45,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   StreamSubscription? _uniLinksSubscription;
   var svcStopped = false.obs;
   bool _taildeskHosting = false;
+  bool _trustTailnetOwner = false;
   var watchIsCanScreenRecording = false;
   var watchIsProcessTrust = false;
   var watchIsInputMonitoring = false;
@@ -65,6 +66,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           child: TaildeskHomePage(
         onConnect: (address) async => await connect(context, address),
         hostingEnabled: _taildeskHosting,
+        trustOwner: _trustTailnetOwner,
+        onTrustOwnerChanged: (value) async {
+          await bind.mainSetOption(
+              key: kOptionTrustTailnetOwner, value: value ? 'Y' : '');
+          if (mounted) setState(() => _trustTailnetOwner = value);
+        },
         serviceStopped: svcStopped.value,
         onHostingChanged: (enabled) async {
           await mainSetBoolOption(kOptionDirectServer, enabled);
@@ -720,6 +727,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    _trustTailnetOwner =
+        isTaildesk && mainGetBoolOptionSync(kOptionTrustTailnetOwner);
     _taildeskHosting =
         isTaildesk ? mainGetBoolOptionSync(kOptionDirectServer) : false;
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {

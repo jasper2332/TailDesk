@@ -16,12 +16,19 @@ bool isTailnetAddress(String value) {
   return values[0] == 100 && values[1]! >= 64 && values[1]! <= 127;
 }
 
+String? taildeskPeerAddress(String id) {
+  const port = ':21118';
+  final host = id.endsWith(port) ? id.substring(0, id.length - port.length) : id;
+  return isTailnetAddress(host) ? host : null;
+}
+
 class TailnetDevice {
   final String id;
   final String name;
   final String address;
   final String os;
   final bool online;
+  final bool? active;
   final String curAddr;
   final String relay;
 
@@ -31,6 +38,7 @@ class TailnetDevice {
     required this.address,
     required this.os,
     required this.online,
+    this.active,
     this.curAddr = '',
     this.relay = '',
   });
@@ -320,6 +328,7 @@ TailnetDevice? _device(dynamic json, [String fallbackId = '']) {
     address: address,
     os: json['OS'] is String ? json['OS'] : '',
     online: json['Online'] == true,
+    active: json['Active'] is bool ? json['Active'] : null,
     curAddr: json['CurAddr'] is String ? json['CurAddr'] : '',
     relay: json['Relay'] is String ? json['Relay'] : '',
   );

@@ -836,6 +836,9 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
   onChanged(String? value) async {
     if (value == null) return;
+    if (const bool.fromEnvironment('TAILDESK')) {
+      ffi.taildeskPath?.userSelectedQuality();
+    }
     await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
   }
 

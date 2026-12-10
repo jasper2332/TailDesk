@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../consts.dart';
+import '../../tailnet/taildesk_session_path.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
 import '../../models/model.dart';
@@ -606,6 +607,17 @@ class QualityMonitor extends StatelessWidget {
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                      if (qualityMonitorModel.parent.target?.taildeskPath
+                          case final path?)
+                        ListenableBuilder(
+                          listenable: path,
+                          builder: (_, __) => path.path == TaildeskPath.unknown
+                              ? const SizedBox.shrink()
+                              : _row('Path', path.label,
+                                  rightColor: path.path == TaildeskPath.direct
+                                      ? Colors.green
+                                      : Colors.orange),
+                        ),
                       if (qualityMonitorModel.webrtcTransport != null)
                         _row("Transport",
                             qualityMonitorModel.webrtcTransport!),

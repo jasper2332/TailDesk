@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'tailscale_status.dart' show isTailnetAddress;
+import 'tailscale_status.dart' show isTailnetAddress, taildeskPeerAddress;
 
 const kTaildeskPort = 21118;
 
@@ -78,12 +78,34 @@ Future<String?> resolveTaildeskTarget(String input,
 }
 
 final _directFailure =
-    RegExp(r'^Failed to connect to (\d{1,3}(?:\.\d{1,3}){3}):21118\b');
+    RegExp(r'^Failed to connect to (\d{1,3}(?:\.\d{1,3}){3}):21118(?:: (.+))?$', caseSensitive: false);
 
-/// A dropped TailDesk session whose reconnect cannot reach the computer yet,
-/// typically while Tailscale is re-establishing after a network change.
-bool isTaildeskReconnectableError(String type, String title, String text) {
+// Match complete transport diagnostics. Business-level close reasons can
+// contain the same words (for example, "Closed manually by the peer").
+final _networkError = RegExp(
+  r'^(?:(?:connection |socket |operation )?(?:reset|aborted|closed|timed out)|'
+  r'(?:connection )?reset by (?:the )?peer|connection closed by peer|broken pipe|forcibly closed|'
+  r'(?:an existing )?connection was forcibly closed by the remote host|'
+  r'(?:an established )?connection was aborted by the software in your host machine|'
+  r'software caused connection abort|unexpected eof|early eof|'
+  r'network is unreachable|no route to host|connection refused|'
+  r'timeout|deadline has elapsed)(?:\.?\s*\(os error \d+\))?\.?$',
+  caseSensitive: false,
+);
+
+bool isTaildeskReconnectableError(String type, String title, String text,
+    {String peerId = ''}) {
   if (type != 'error' || title != 'Connection Error') return false;
-  final match = _directFailure.firstMatch(text);
-  return match != null && isTailnetAddress(match.group(1)!);
+  final diagnostic =
+      text.trim().replaceFirst(RegExp(r': Please try later$'), '');
+  final address = taildeskPeerAddress(peerId);
+  final match = _directFailure.firstMatch(diagnostic);
+  if (match != null) {
+    final target = match[1]!;
+    final cause = match[2];
+    return isTailnetAddress(target) &&
+        (peerId.isEmpty || address == target) &&
+        (cause == null || _networkError.hasMatch(cause));
+  }
+  return address != null && _networkError.hasMatch(diagnostic);
 }

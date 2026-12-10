@@ -42,6 +42,8 @@ pub(crate) struct SelfNode {
     pub id: String,
     #[serde(rename = "UserID")]
     pub user_id: u64,
+    #[serde(rename = "Tags")]
+    pub tags: Option<Vec<String>>,
     #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_as_default")]
     pub ips: Vec<String>,
 }
@@ -75,8 +77,18 @@ pub(crate) struct Node {
     #[serde(rename = "StableID")]
     pub stable_id: String,
     pub user: u64,
+    #[serde(default)]
+    pub sharer: u64,
+    pub hostinfo: Option<Hostinfo>,
     pub tags: Option<Vec<String>>,
     pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct Hostinfo {
+    #[serde(default)]
+    pub sharee_node: bool,
 }
 
 #[derive(Deserialize)]

@@ -47,28 +47,45 @@ void main() {
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1000, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    bool? hosting;
+    var hosting = false;
+    var trust = false;
     await tester.runAsync(() async {
       await tester.pumpWidget(MaterialApp(
-          home: Scaffold(
-        body: TaildeskHomePage(
-          onConnect: (_) async {},
-          onHostingChanged: (value) async => hosting = value,
-          onSetPassword: () {},
-          onSecurity: () {},
-          onStartService: () {},
-          hostingEnabled: false,
-          serviceStopped: false,
-          setupHelp: const SizedBox.shrink(),
+        home: Scaffold(
+          body: StatefulBuilder(
+              builder: (context, update) => TaildeskHomePage(
+                    onConnect: (_) async {},
+                    onHostingChanged: (value) async =>
+                        update(() => hosting = value),
+                    onSetPassword: () {},
+                    onSecurity: () {},
+                    onStartService: () {},
+                    trustOwner: trust,
+                    onTrustOwnerChanged: (value) async =>
+                        update(() => trust = value),
+                    hostingEnabled: hosting,
+                    serviceStopped: false,
+                    setupHelp: const SizedBox.shrink(),
+                  )),
         ),
-      )));
+      ));
     });
 
     expect(find.text('TailDesk'), findsOneWidget);
     expect(find.text('设置访问密码'), findsOneWidget);
-    await tester.tap(find.byType(SwitchListTile));
+    final owner = find.widgetWithText(SwitchListTile, '同账号 Tailscale 设备免密接入');
+    if (isTaildesk) {
+      expect(tester.widget<SwitchListTile>(owner).onChanged, isNull);
+    }
+    await tester.tap(find.widgetWithText(SwitchListTile, '允许此电脑被控制'));
     await tester.pump();
     expect(hosting, isTrue);
+    if (isTaildesk) {
+      await tester.tap(owner);
+      await tester.pump();
+      expect(trust, isTrue);
+      expect(tester.widget<SwitchListTile>(owner).value, isTrue);
+    }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -119,10 +136,10 @@ void main() {
       (tester) async {
     int retries = 0;
     Future<void> show(String os,
-        {bool online = true,
-        String curAddr = '',
-        String relay = 'tok',
-        bool probing = false}) =>
+            {bool online = true,
+            String curAddr = '',
+            String relay = 'tok',
+            bool probing = false}) =>
         tester.pumpWidget(MaterialApp(
           home: Scaffold(
             body: TaildeskDeviceTile(

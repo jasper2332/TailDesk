@@ -14,6 +14,14 @@ Windows、Mac 与 Android 双向远控，基于 RustDesk 1.5.1 二次开发，�
 
 首次登录 Tailscale、macOS 权限授权和 Windows 服务安装，需要在对应电脑上完成。被控电脑需要开机、联网并运行被控服务。
 
+## TailDesk 1.0 连接与体检
+
+- **免密接入**默认关闭。被控电脑开启「允许此电脑被控制」后，可打开「同账号 Tailscale 设备免密接入」。本机通过 WhoIs 核对连接来源，只信任同账号的个人设备，拒绝标签与共享节点。仅点击同意模式仍需本机确认，已配置的双重验证继续生效。
+- **建立连接**时，桌面客户端会对列表里尚未直连的设备预热打洞，最多等待约 1.2 秒。桌面被控服务优先通过 Tailscale LocalAPI 轮询状态，失败时回退到 CLI。若活跃桌面会话持续中继至少 20 秒，服务端会在后台执行 rebind 并 ping 对端，后续尝试逐级延长间隔。
+- **会话中**可在质量监控的 Path 行查看当前路径。进入中继时，窗口角落会出现「重新打洞」，关闭质量监控也可使用。连续两次约 8 秒间隔的采样都为中继时，高画质或自定义画质会暂降为均衡；恢复直连后还原原档位，期间手动选择的画质优先。
+- **切网重连**适用于已成功建立的 TailDesk 会话。发生网络瞬断后最多自动重试 60 秒，桌面端重试时还会异步预热路径。密码错误、权限拒绝和主动踢出会结束重试。
+- **桌面连接体检**位于首页右上角。它汇总 Tailscale、UDP、NAT 映射、IPv4/IPv6、最近 DERP 及延迟，并显示被控服务和免密设置。若本机网卡出现 `198.18.0.0/15` 地址，首页会提示可能的代理 TUN 冲突。可改用系统代理或放行 Tailscale，再点「重新检测」；「全局重新打洞 (Rebind)」作用于本机 Tailscale。
+
 macOS 调用 Tailscale 子进程时继承父环境并显式设置 `TAILSCALE_BE_CLI=1`，避免后台服务缺少终端环境变量时误启动 GUI、无法返回状态 JSON。[官方 CLI 说明](https://tailscale.com/docs/reference/tailscale-cli?tab=macos)
 
 现有 `v0.1.0-preview` Mac 包早于此修复：后台部署时需在被控服务 LaunchAgent 的 `EnvironmentVariables` 中加入 `TAILSCALE_BE_CLI=1`，并重载该服务。保留一个被控服务任务，避免多个任务争抢 IPC 和监听端口；Windows 包不受此问题影响。
@@ -38,7 +46,7 @@ Windows 也可用 tailscale set --unattended=true 启用 Tailscale 无人值守�
 
 现有 Windows/Mac 预览包可直接通过地址连接手机。Android 不依赖手机上的 Tailscale Shell 命令或公共 RustDesk ID：电脑列表复用 RustDesk 最近连接记录中的 `100.x` 条目，设备名通过系统 DNS（Tailscale MagicDNS）解析为 `100.x` 地址。
 
-列表延迟通过对电脑 21118 端口发起 TCP 连接测量，在进入页面、下拉刷新和回到前台时更新；被控端只在登录成功后替换同源旧会话，测量不会打断正在进行的远控。安卓无法读取 Tailscale 的直连/中继状态，延迟较高时仅提示可能经过中继。已建立的会话因切换网络或锁屏断开、重连报“Failed to connect to 100.x:21118”时，TailDesk 构建沿用上游离线重试窗口自动重试约 30 秒。
+列表在进入页面、下拉刷新和回到前台时，通过 TCP 探测电脑的 21118 端口。探测最多等待 6 秒，5G 或冷中继唤醒超时显示「响应慢」，连接被拒或网络不可达显示「连不上」，两种状态均可直接点击连接。延迟较高时提示可能经过中继。被控端只在登录成功后替换同源旧会话，探测不会打断远控。
 
 Android 通过当前应用的活动 VPN 网络读取 `100.64.0.0/10` 内的本机 IPv4，避免使用蜂窝网络的 CGN 地址；同时检查官方 Tailscale 应用是否安装。系统公开 API 不向普通应用提供其他 VPN 的归属 UID，因此需要用户在 Tailscale 中确认连接及应用范围。[Android 网络状态 API](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)
 
@@ -100,7 +108,7 @@ Windows 的 cargo 命令附加 --lib，Flutter 目标改为 windows。脚本还�
 
 ## 当前验证状态与双机验收
 
-已通过 9 项 Dart/Flutter 测试、新模块静态分析和完整 Dart 客户端 kernel 编译。
+TailDesk 1.0 的 Dart 验收覆盖设备发现、桌面首页、Android 探测、会话路径和连接体检。CI 分别在默认配置和 `TAILDESK=true` 下运行测试，原生构建前另行编译完整 Dart 客户端 kernel。
 
 Android arm64 APK 已构建成功，通过包名、应用名、四个原生库及持久签名检查，四库 ELF 均满足 16KB 对齐。对应源码提交为 `f089322cd3855b43052b82b4b9ac310045897dd0`。[Android 构建记录](https://github.com/jasper2332/TailDesk/actions/runs/41966495982/job/127046150247)。手机与 Windows/Mac 的实际连接、画面和输入操作在安装授权后验收。
 
@@ -123,9 +131,9 @@ Windows x64 主程序构建、原生 Rust 测试和 ZIP 打包上传均已成功
 | flutter/lib/desktop/pages/desktop_home_page.dart | 接入自己的首页，保留原有权限遮罩和授权入口 |
 | flutter/lib/common.dart | 自定义客户端停用上游更新提示 |
 | src/server.rs、src/server/connection.rs | 仅 `tailnet` profile 下在连接订阅与销毁时触发同源 IP 旧远程会话替换和注销 |
-| src/tailnet.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址；启用 TCP Keepalive、桌面端关闭接入清理、同端脏连接替换与抗抖动低频 CLI 轮询 |
+| src/tailnet.rs、src/tailnet_localapi.rs | Android 通过已有 JNI 获取获准共享的 VPN 地址。桌面端使用 LocalAPI 轮询、WhoIs 身份校验和活跃会话中继恢复，保留 CLI 回退 |
 | flutter/lib/mobile/pages/home_page.dart、server_page.dart | 仅 Android TailDesk 构建接入专用控制页和手机信息卡，保留原录屏、辅助功能与连接确认流程 |
-| flutter/lib/models/model.dart | 仅 TailDesk 构建：已建立的 Tailscale 直连会话重连失败时，复用上游离线自动重试窗口 |
+| flutter/lib/models/model.dart | TailDesk 会话发生网络瞬断时在 60 秒内重试，并与桌面会话路径监测联动 |
 | Android MainActivity.kt、MainService.kt | 增加只读 VPN 地址接口和打开 Tailscale 应用入口，保证共享授权状态对 JNI 后台线程可见 |
 | AndroidManifest.xml、app/build.gradle | 增加 Tailscale 包查询及品牌占位符，TailDesk 构建使用独立包名、Android 6+ 和持久签名 |
 | scripts/taildesk.py、taildesk.yml | 增加 Android 单平台构建、签名、原生库检查与对应源码产物 |

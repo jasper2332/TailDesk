@@ -87,8 +87,16 @@ jobs:
         working-directory: flutter
         run: |
           flutter pub get
-          flutter analyze lib/tailnet
-          flutter test --dart-define=TAILDESK=true test/tailscale_status_test.dart test/taildesk_home_page_test.dart test/taildesk_android_test.dart test/taildesk_session_path_test.dart
+          tests=(
+            test/tailscale_status_test.dart
+            test/taildesk_home_page_test.dart
+            test/taildesk_android_test.dart
+            test/taildesk_session_path_test.dart
+            test/taildesk_health_test.dart
+          )
+          flutter analyze lib/tailnet "${tests[@]}"
+          flutter test "${tests[@]}"
+          flutter test --dart-define=TAILDESK=true "${tests[@]}"
       - name: Compile complete TailDesk Dart kernel
         if: inputs.build-native
         working-directory: flutter

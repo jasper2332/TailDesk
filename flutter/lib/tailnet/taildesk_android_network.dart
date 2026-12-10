@@ -5,7 +5,7 @@ import 'tailscale_status.dart' show isTailnetAddress, taildeskPeerAddress;
 
 const kTaildeskPort = 21118;
 
-enum TaildeskLinkLevel { good, fair, poor, unreachable }
+enum TaildeskLinkLevel { good, fair, poor, timeout, unreachable }
 
 /// Result of opening a TCP connection to a computer's TailDesk port.
 ///
@@ -13,27 +13,37 @@ enum TaildeskLinkLevel { good, fair, poor, unreachable }
 /// successful login, so a bare connect never interrupts a running session.
 class TaildeskProbe {
   final Duration? latency;
+  final bool _timedOut;
 
-  const TaildeskProbe(this.latency);
+  const TaildeskProbe(this.latency) : _timedOut = false;
+  const TaildeskProbe.unreachable() : this(null);
+  const TaildeskProbe.timeout()
+      : latency = null,
+        _timedOut = true;
 
   bool get reachable => latency != null;
 
   TaildeskLinkLevel get level {
     final ms = latency?.inMilliseconds;
-    if (ms == null) return TaildeskLinkLevel.unreachable;
+    if (ms == null) {
+      return _timedOut
+          ? TaildeskLinkLevel.timeout
+          : TaildeskLinkLevel.unreachable;
+    }
     if (ms < 30) return TaildeskLinkLevel.good;
     if (ms < 80) return TaildeskLinkLevel.fair;
     return TaildeskLinkLevel.poor;
   }
 
-  String get label =>
-      latency == null ? '连不上' : '${latency!.inMilliseconds} ms';
+  String get label => latency == null
+      ? (_timedOut ? '响应慢' : '连不上')
+      : '${latency!.inMilliseconds} ms';
 }
 
 Future<TaildeskProbe> probeTaildesk(
   String address, {
   int port = kTaildeskPort,
-  Duration timeout = const Duration(seconds: 3),
+  Duration timeout = const Duration(seconds: 6),
 }) async {
   final watch = Stopwatch()..start();
   try {
@@ -41,10 +51,15 @@ Future<TaildeskProbe> probeTaildesk(
     watch.stop();
     socket.destroy();
     return TaildeskProbe(watch.elapsed);
-  } on SocketException {
-    return const TaildeskProbe(null);
+  } on SocketException catch (e) {
+    // Socket.connect's deadline throws SocketException on the Dart VM.
+    if (e.message.startsWith('Connection timed out') ||
+        e.osError?.errorCode == 110) {
+      return const TaildeskProbe.timeout();
+    }
+    return const TaildeskProbe.unreachable();
   } on TimeoutException {
-    return const TaildeskProbe(null);
+    return const TaildeskProbe.timeout();
   }
 }
 

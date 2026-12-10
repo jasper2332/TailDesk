@@ -115,6 +115,56 @@ List<String> _cliCandidates() => <String>[
       'tailscale',
     ];
 
+class TailnetNetcheck {
+  final bool? udp;
+  final bool? mappingVariesByDestIP;
+  final String? ipv4;
+  final String? ipv6;
+  final String? nearestDerp;
+  final String? latency;
+  final String? error;
+
+  const TailnetNetcheck(
+      {this.udp,
+      this.mappingVariesByDestIP,
+      this.ipv4,
+      this.ipv6,
+      this.nearestDerp,
+      this.latency,
+      this.error});
+
+  factory TailnetNetcheck.parse(String output) {
+    final fields = <String, String>{};
+    final latencies = <String, String>{};
+    final field = RegExp(
+        r'^\*?\s*(UDP|IPv4|IPv6|MappingVariesByDestIP|Nearest DERP):\s*(.+)$');
+    final relay =
+        RegExp(r'^-\s*(\S+):\s*([\d.]+(?:ms|s|µs|us|ns))\s+\((.+)\)$');
+    for (final rawLine in const LineSplitter().convert(output)) {
+      final line = rawLine.trim();
+      final entry = field.firstMatch(line);
+      if (entry != null) fields[entry[1]!] = entry[2]!.trim();
+      final region = relay.firstMatch(line);
+      if (region != null) {
+        latencies[region[1]!] = region[2]!;
+        latencies[region[3]!] = region[2]!;
+      }
+    }
+    final nearest = fields['Nearest DERP'];
+    return TailnetNetcheck(
+      udp: bool.tryParse(fields['UDP'] ?? ''),
+      mappingVariesByDestIP:
+          bool.tryParse(fields['MappingVariesByDestIP'] ?? ''),
+      ipv4: fields['IPv4'],
+      ipv6: fields['IPv6'],
+      nearestDerp: nearest == '[none]' || nearest?.startsWith('unknown') == true
+          ? null
+          : nearest,
+      latency: latencies[nearest],
+    );
+  }
+}
+
 class TailnetStatus {
   final String backendState;
   final TailnetDevice? self;
@@ -218,6 +268,47 @@ class TailnetStatus {
 
   static Future<bool> rebind() =>
       _runAction(['debug', 'rebind'], const Duration(seconds: 3));
+
+  static Future<TailnetNetcheck> netcheck() async {
+    Process? child;
+    var expired = false;
+    const timedOut = TailnetNetcheck(error: '网络检测超过 6 秒，请稍后重新检测。');
+    Future<TailnetNetcheck> run() async {
+      for (final executable in _cliCandidates()) {
+        if (expired) return timedOut;
+        try {
+          final process = await Process.start(executable, ['netcheck'],
+              environment:
+                  Platform.isMacOS ? const {'TAILSCALE_BE_CLI': '1'} : null);
+          child = process;
+          if (expired) {
+            process.kill();
+            return timedOut;
+          }
+          final (output, _, code) = await (
+            process.stdout
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .join(),
+            process.stderr.drain<void>(),
+            process.exitCode,
+          ).wait;
+          return code == 0
+              ? TailnetNetcheck.parse(output)
+              : const TailnetNetcheck(
+                  error: 'netcheck 执行失败，请检查 Tailscale 后重新检测。');
+        } on ProcessException {
+          continue;
+        }
+      }
+      return const TailnetNetcheck(error: '找不到 Tailscale 命令，请检查安装后重新检测。');
+    }
+
+    return run().timeout(const Duration(seconds: 6), onTimeout: () {
+      expired = true;
+      child?.kill();
+      return timedOut;
+    });
+  }
 
   static Future<void> warmUpPeer(String address) async {
     if (!isTailnetAddress(address)) return;

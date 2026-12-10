@@ -46,11 +46,20 @@ class TaildeskComputer {
   }
 }
 
-Color _levelColor(BuildContext context, TaildeskLinkLevel level) {
+Color _levelColor(
+    BuildContext context, TaildeskLinkLevel level, bool onPrimaryContainer) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
   switch (level) {
     case TaildeskLinkLevel.good:
+      if (onPrimaryContainer) {
+        return dark ? Colors.green.shade200 : Colors.green.shade800;
+      }
       return Colors.green.shade600;
     case TaildeskLinkLevel.fair:
+    case TaildeskLinkLevel.timeout:
+      if (onPrimaryContainer) {
+        return dark ? Colors.orange.shade200 : Colors.brown.shade700;
+      }
       return Colors.orange.shade700;
     case TaildeskLinkLevel.poor:
     case TaildeskLinkLevel.unreachable:
@@ -62,8 +71,13 @@ Color _levelColor(BuildContext context, TaildeskLinkLevel level) {
 class TaildeskLatencyBadge extends StatelessWidget {
   final TaildeskProbe? probe;
   final bool probing;
+  final bool onPrimaryContainer;
 
-  const TaildeskLatencyBadge({super.key, this.probe, this.probing = false});
+  const TaildeskLatencyBadge(
+      {super.key,
+      this.probe,
+      this.probing = false,
+      this.onPrimaryContainer = false});
 
   @override
   Widget build(BuildContext context) {
@@ -77,11 +91,13 @@ class TaildeskLatencyBadge extends StatelessWidget {
             : const SizedBox.shrink(),
       );
     }
-    final color = _levelColor(context, probe.level);
+    final color = _levelColor(context, probe.level, onPrimaryContainer);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
+        color: onPrimaryContainer
+            ? Theme.of(context).colorScheme.surface.withOpacity(0.92)
+            : color.withOpacity(0.12),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Text(probe.label,
@@ -95,6 +111,8 @@ String? taildeskLinkHint(TaildeskProbe? probe) {
   switch (probe?.level) {
     case TaildeskLinkLevel.poor:
       return '延迟较高，可能经过中继';
+    case TaildeskLinkLevel.timeout:
+      return '5G 或中继唤醒较慢，可直接点击连接';
     case TaildeskLinkLevel.unreachable:
       return '电脑未开机、未开启被控接入或 Tailscale 未连接';
     default:
@@ -229,7 +247,8 @@ class TaildeskAndroidResumeCard extends StatelessWidget {
                             fontSize: 12, color: scheme.onPrimaryContainer)),
                   ]),
             ),
-            TaildeskLatencyBadge(probe: probe, probing: probing),
+            TaildeskLatencyBadge(
+                probe: probe, probing: probing, onPrimaryContainer: true),
             const SizedBox(width: 8),
             FilledButton(onPressed: onConnect, child: const Text('连接')),
           ]),

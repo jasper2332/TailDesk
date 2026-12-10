@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_network.dart';
@@ -115,7 +117,76 @@ void main() {
 
     expect(open.reachable, isTrue);
     expect(closed.reachable, isFalse);
+    expect(closed.level, TaildeskLinkLevel.unreachable);
     expect(closed.label, '连不上');
+  });
+
+  test('a six-second cold connection timeout is distinct from refusal',
+      () async {
+    for (final failure in [
+      TimeoutException('deadline'),
+      const SocketException(
+          'Connection timed out, host: 100.80.1.2, port: 21118'),
+      const SocketException('Connection failed',
+          osError: OSError('Connection timed out', 110)),
+      const SocketException('Connection refused'),
+    ]) {
+      final result = await IOOverrides.runZoned(
+          () => probeTaildesk('100.80.1.2'), socketConnect: (host, port,
+              {sourceAddress, sourcePort = 0, timeout}) async {
+        expect(timeout, const Duration(seconds: 6));
+        throw failure;
+      });
+      final refused =
+          failure is SocketException && failure.message == 'Connection refused';
+      expect(result.level,
+          refused ? TaildeskLinkLevel.unreachable : TaildeskLinkLevel.timeout);
+      expect(result.label, refused ? '连不上' : '响应慢');
+      expect(taildeskLinkHint(result), contains(refused ? '未开启被控接入' : '5G'));
+    }
+  });
+
+  testWidgets(
+      'resume card badges are legible and allow connecting at every level',
+      (tester) async {
+    var connections = 0;
+    for (final brightness in Brightness.values) {
+      final scheme =
+          ColorScheme.fromSeed(seedColor: Colors.blue, brightness: brightness);
+      for (final probe in const [
+        TaildeskProbe(Duration(milliseconds: 12)),
+        TaildeskProbe(Duration(milliseconds: 55)),
+        TaildeskProbe(Duration(milliseconds: 120)),
+        TaildeskProbe.timeout(),
+        TaildeskProbe.unreachable(),
+      ]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: ThemeData(colorScheme: scheme),
+          home: Scaffold(
+              body: TaildeskAndroidResumeCard(
+            computer: const TaildeskComputer(address: '100.80.1.2'),
+            probe: probe,
+            onConnect: () => connections++,
+          )),
+        ));
+        await tester.pumpAndSettle();
+        final badge = find.byType(TaildeskLatencyBadge);
+        expect(tester.widget<TaildeskLatencyBadge>(badge).onPrimaryContainer,
+            isTrue);
+        final capsule = tester.widget<Container>(
+            find.descendant(of: badge, matching: find.byType(Container)));
+        final background = (capsule.decoration as BoxDecoration).color!;
+        expect(background, scheme.surface.withOpacity(0.92));
+        final text = tester.widget<Text>(find.text(probe.label)).style!.color!;
+        final surface = Color.alphaBlend(background, scheme.primaryContainer)
+            .computeLuminance();
+        final ink = text.computeLuminance();
+        expect((max(ink, surface) + 0.05) / (min(ink, surface) + 0.05),
+            greaterThanOrEqualTo(4.5));
+        await tester.tap(find.text('连接'));
+      }
+    }
+    expect(connections, 10);
   });
 
   test('retries a dropped session only for Tailscale direct connections', () {

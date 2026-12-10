@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'taildesk_health.dart';
 import 'tailscale_status.dart';
 
 const isTaildesk = bool.fromEnvironment('TAILDESK');
@@ -18,6 +19,7 @@ class TaildeskHomePage extends StatefulWidget {
   final Future<void> Function(bool) onTrustOwnerChanged;
   final bool serviceStopped;
   final Widget setupHelp;
+  final TaildeskHealthChecks health;
 
   const TaildeskHomePage({
     super.key,
@@ -31,6 +33,7 @@ class TaildeskHomePage extends StatefulWidget {
     required this.onTrustOwnerChanged,
     required this.serviceStopped,
     required this.setupHelp,
+    this.health = const TaildeskHealthChecks(),
   });
 
   @override
@@ -44,24 +47,51 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
   final Set<String> _probing = {};
   final _address = TextEditingController();
   Timer? _timer;
+  bool _tunConflict = false;
+  bool _bannerDismissed = false;
 
   @override
   void initState() {
     super.initState();
     _refresh();
+    if (isTaildesk) widget.health.checkTun().then(_updateTunBanner);
     _timer = Timer.periodic(const Duration(seconds: 10), (_) => _refresh());
   }
 
   Future<void> _refresh() async {
     if (_refreshing) return;
     setState(() => _refreshing = true);
-    final status = await TailnetStatus.load();
+    final status = await widget.health.loadStatus();
     if (mounted) {
       setState(() {
         _status = status;
         _refreshing = false;
       });
     }
+  }
+
+  void _updateTunBanner(bool? detected) {
+    if (mounted && _tunConflict != (detected == true)) {
+      setState(() => _tunConflict = detected == true);
+    }
+  }
+
+  void _openHealth() {
+    showDialog<void>(
+      context: context,
+      builder: (_) => _HealthDialog(
+        rebind: widget.health.rebind,
+        check: () async {
+          final report = await widget.health.run(
+            hostingEnabled: widget.hostingEnabled,
+            serviceStopped: widget.serviceStopped,
+            trustOwner: widget.trustOwner,
+          );
+          _updateTunBanner(report.tunConflict);
+          return report;
+        },
+      ),
+    );
   }
 
   Future<void> _probe(TailnetDevice device, {bool rebind = false}) async {
@@ -283,9 +313,30 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
               const Spacer(),
               Text(status?.connected == true ? 'Tailscale 已连接' : '等待连接',
                   style: const TextStyle(fontSize: 12)),
+              if (isTaildesk)
+                TextButton.icon(
+                  onPressed: _openHealth,
+                  icon: const Icon(Icons.monitor_heart_outlined, size: 18),
+                  label: const Text('连接体检'),
+                ),
             ]),
             const SizedBox(height: 6),
             const Text('家里与公司，随时连接。'),
+            if (isTaildesk && _tunConflict && !_bannerDismissed)
+              Card(
+                color: Theme.of(context).colorScheme.tertiaryContainer,
+                child: ListTile(
+                  title: const Text('检测到代理 TUN 网段，可能影响直连。'),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    TextButton(onPressed: _openHealth, child: const Text('详情')),
+                    IconButton(
+                      tooltip: '收起告警',
+                      onPressed: () => setState(() => _bannerDismissed = true),
+                      icon: const Icon(Icons.close),
+                    ),
+                  ]),
+                ),
+              ),
             const SizedBox(height: 24),
             if (constraints.maxWidth >= 760)
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -302,6 +353,97 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
         ),
       );
     });
+  }
+}
+
+class _HealthDialog extends StatefulWidget {
+  final Future<TaildeskHealthReport> Function() check;
+  final Future<bool> Function() rebind;
+
+  const _HealthDialog({required this.check, required this.rebind});
+
+  @override
+  State<_HealthDialog> createState() => _HealthDialogState();
+}
+
+class _HealthDialogState extends State<_HealthDialog> {
+  TaildeskHealthReport? _report;
+  bool _busy = false;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  Future<void> _run({bool rebind = false}) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+    String? message;
+    try {
+      if (rebind) {
+        message =
+            await widget.rebind() ? '已请求重新打洞。' : '重新打洞失败，请检查 Tailscale 是否运行。';
+        if (!mounted) return;
+      }
+      final report = await widget.check();
+      if (mounted) setState(() => _report = report);
+    } catch (_) {
+      message = '未能完成体检，请重新检测。';
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _message = message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('连接健康体检'),
+      scrollable: true,
+      content: SizedBox(
+          width: 460,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_busy) const LinearProgressIndicator(semanticsLabel: '正在检测'),
+              for (final item in _report?.items ?? const <TaildeskHealthItem>[])
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: switch (item.level) {
+                    TaildeskHealthLevel.ok => Icon(Icons.check_circle_outline,
+                        color: scheme.primary, semanticLabel: '正常'),
+                    TaildeskHealthLevel.warn => Icon(Icons.warning_amber,
+                        color: scheme.tertiary, semanticLabel: '提醒'),
+                    TaildeskHealthLevel.error => Icon(Icons.error_outline,
+                        color: scheme.error, semanticLabel: '异常'),
+                  },
+                  title: Text(item.title),
+                  subtitle: Text(item.advice),
+                ),
+              if (_message != null) Text(_message!),
+            ],
+          )),
+      actions: [
+        TextButton(onPressed: _busy ? null : _run, child: const Text('重新检测')),
+        TextButton(
+            onPressed: _busy ? null : () => _run(rebind: true),
+            child: const Text('全局重新打洞 (Rebind)')),
+        TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭')),
+      ],
+    );
   }
 }
 

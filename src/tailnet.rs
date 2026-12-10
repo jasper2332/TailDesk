@@ -3,10 +3,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
 };
 
-use serde::Deserialize;
-
-#[cfg(all(feature = "tailnet", not(target_os = "android")))]
-use std::{io::ErrorKind, path::PathBuf};
 #[cfg(all(feature = "tailnet", unix))]
 use std::os::unix::io::AsRawFd;
 #[cfg(all(feature = "tailnet", target_os = "windows"))]
@@ -18,10 +14,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+#[path = "tailnet_localapi.rs"]
+pub(crate) mod localapi;
 #[cfg(feature = "tailnet")]
 use base::config::keys::OPTION_DIRECT_SERVER;
-#[cfg(all(feature = "tailnet", not(target_os = "android")))]
-use hbb_common::tokio::process::Command;
 #[cfg(feature = "tailnet")]
 use hbb_common::{
     config::{self, option2bool, Config},
@@ -32,6 +29,8 @@ use hbb_common::{
         time::Instant,
     },
 };
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+use localapi::Status;
 
 pub(crate) fn is_tailnet_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
@@ -51,53 +50,16 @@ pub(crate) fn validate_peer(peer: &str) -> hbb_common::ResultType<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct Status {
-    #[serde(rename = "BackendState")]
-    backend_state: String,
-    #[serde(rename = "Self")]
-    self_node: Option<SelfNode>,
-}
-
-#[derive(Deserialize)]
-struct SelfNode {
-    #[serde(rename = "TailscaleIPs", default)]
-    ips: Vec<String>,
-}
-
-fn status_ipv4(data: &[u8]) -> Result<Option<Ipv4Addr>, serde_json::Error> {
-    let status: Status = serde_json::from_slice(data)?;
-    if status.backend_state != "Running" {
-        return Ok(None);
-    }
-    Ok(status.self_node.and_then(|node| {
-        node.ips.into_iter().find_map(|ip| {
-            ip.parse::<Ipv4Addr>()
-                .ok()
-                .filter(|ip| is_tailnet_ip(IpAddr::V4(*ip)))
-        })
-    }))
-}
-
 #[cfg(all(feature = "tailnet", not(target_os = "android")))]
-fn cli_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    #[cfg(target_os = "macos")]
-    paths.extend([
-        PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
-        PathBuf::from("/opt/homebrew/bin/tailscale"),
-        PathBuf::from("/usr/local/bin/tailscale"),
-    ]);
-    #[cfg(target_os = "windows")]
-    paths.push(
-        std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-            .join("Tailscale")
-            .join("tailscale.exe"),
-    );
-    paths.push(PathBuf::from("tailscale"));
-    paths
+fn status_ipv4(status: &Status) -> Option<Ipv4Addr> {
+    if status.backend_state != "Running" {
+        return None;
+    }
+    status.self_node.as_ref()?.ips.iter().find_map(|ip| {
+        ip.parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| is_tailnet_ip(IpAddr::V4(*ip)))
+    })
 }
 
 const MAX_TRANSIENT_PROBE_FAILURES: u8 = 3;
@@ -299,90 +261,170 @@ fn enable_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
     }
 }
 
+#[cfg(feature = "tailnet")]
+fn tune_tcp(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        log::trace!("Cannot enable TCP_NODELAY: {err}");
+    }
+    if let Err(err) = enable_tcp_keepalive(stream) {
+        log::trace!("Cannot enable TCP keepalive: {err}");
+    }
+}
+
+#[cfg(feature = "tailnet")]
+async fn connect_socket(addr: SocketAddr, timeout_ms: u64) -> hbb_common::ResultType<TcpStream> {
+    let socket =
+        tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(addr)).await??;
+    tune_tcp(&socket);
+    Ok(socket)
+}
+
+#[cfg(feature = "tailnet")]
+pub(crate) async fn connect_direct(
+    target: String,
+    timeout_ms: u64,
+) -> hbb_common::ResultType<hbb_common::Stream> {
+    if Config::get_socks().is_some() {
+        return hbb_common::socket_client::connect_tcp_local(target, None, timeout_ms).await;
+    }
+    let socket = connect_socket(target.parse()?, timeout_ms).await?;
+    let local_addr = socket.local_addr()?;
+    Ok(hbb_common::Stream::from(socket, local_addr))
+}
+
 #[cfg(all(feature = "tailnet", not(target_os = "android")))]
-async fn local_ipv4(cached_cli: &mut Option<PathBuf>) -> LocalIpProbe {
-    let mut candidates = Vec::new();
-    if let Some(cached) = cached_cli.clone() {
-        candidates.push(cached);
-    }
-    for path in cli_candidates() {
-        if !candidates.contains(&path) {
-            candidates.push(path);
+#[derive(Default)]
+struct RelayRecoveryTracker {
+    sessions: HashMap<(Ipv4Addr, i32), RelayStreak>,
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+#[derive(Default)]
+struct RelayStreak {
+    since: Option<Instant>,
+    retry_at: Option<Instant>,
+    backoff_step: usize,
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+impl RelayRecoveryTracker {
+    fn update(
+        &mut self,
+        now: Instant,
+        active: &HashMap<String, Vec<i32>>,
+        status: &Status,
+    ) -> Vec<Ipv4Addr> {
+        let mut previous = std::mem::take(&mut self.sessions);
+        let mut retry = Vec::new();
+        if status.backend_state != "Running" || active.is_empty() {
+            return retry;
         }
-    }
-    let mut saw_transient = false;
-    for executable in candidates {
-        if executable.components().count() > 1 && !executable.is_file() {
-            if cached_cli.as_ref() == Some(&executable) {
-                *cached_cli = None;
+        for peer in status.peers.values() {
+            if !peer.cur_addr.is_empty()
+                || peer.os.eq_ignore_ascii_case("android")
+                || peer.os.eq_ignore_ascii_case("ios")
+            {
+                continue;
             }
-            continue;
-        }
-        let mut command = Command::new(&executable);
-        command.args(["status", "--json"]).kill_on_drop(true);
-        #[cfg(target_os = "macos")]
-        command.env("TAILSCALE_BE_CLI", "1");
-        #[cfg(target_os = "windows")]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        match tokio::time::timeout(Duration::from_secs(3), command.output()).await {
-            Ok(Ok(output)) if output.status.success() => match status_ipv4(&output.stdout) {
-                Ok(Some(ip)) => {
-                    *cached_cli = Some(executable);
-                    return LocalIpProbe::Running(ip);
+            for address in &peer.ips {
+                let Some(&id) = active.get(address).and_then(|ids| ids.last()) else {
+                    continue;
+                };
+                let Ok(ip) = address.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                let key = (ip, id);
+                let mut streak = previous.remove(&key).unwrap_or_default();
+                if peer.active && !peer.relay.is_empty() {
+                    let since = *streak.since.get_or_insert(now);
+                    if now.duration_since(since) >= Duration::from_secs(20)
+                        && streak.retry_at.map_or(true, |at| now >= at)
+                    {
+                        let delay = [180, 600, 1800][streak.backoff_step];
+                        streak.retry_at = Some(now + Duration::from_secs(delay));
+                        streak.backoff_step = (streak.backoff_step + 1).min(2);
+                        retry.push(ip);
+                    }
+                } else {
+                    streak.since = None;
                 }
-                Ok(None) => {
-                    *cached_cli = Some(executable);
-                    return LocalIpProbe::Stopped;
+                self.sessions.insert(key, streak);
+            }
+        }
+        retry
+    }
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+async fn recover_relayed_peers(peers: Vec<Ipv4Addr>) {
+    // Rebind affects the whole daemon, so one request serves this batch.
+    if let Err(err) = localapi::trigger_rebind().await {
+        log::trace!("Tailnet rebind failed: {err}");
+    }
+    for ip in peers {
+        tokio::spawn(async move {
+            if let Err(err) = localapi::ping_peer(ip).await {
+                log::trace!("Tailnet ping failed: {err}");
+            }
+        });
+    }
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+#[derive(Default)]
+struct DesktopPoll {
+    pending: tokio::task::JoinSet<std::io::Result<Status>>,
+    active_check: Option<Instant>,
+    recovery: RelayRecoveryTracker,
+}
+
+#[cfg(all(feature = "tailnet", not(target_os = "android")))]
+impl DesktopPoll {
+    fn poll(&mut self, next_check: Instant) -> Option<LocalIpProbe> {
+        let now = Instant::now();
+        if let Some(result) = self.pending.try_join_next() {
+            let probe = match result
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+            {
+                Ok(status) => {
+                    let active = active_remotes()
+                        .lock()
+                        .map(|active| active.clone())
+                        .unwrap_or_default();
+                    let peers = self.recovery.update(now, &active, &status);
+                    if !peers.is_empty() {
+                        tokio::spawn(recover_relayed_peers(peers));
+                    }
+                    status_ipv4(&status).map_or(LocalIpProbe::Stopped, LocalIpProbe::Running)
                 }
                 Err(err) => {
-                    saw_transient = true;
+                    for streak in self.recovery.sessions.values_mut() {
+                        streak.since = None;
+                    }
                     hbb_common::throttled_log!(
                         Duration::from_secs(30),
                         warn,
-                        "Invalid Tailscale status: {err}"
+                        "Cannot read Tailscale status: {err}"
                     );
+                    LocalIpProbe::TransientError
                 }
-            },
-            Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
-                if cached_cli.as_ref() == Some(&executable) {
-                    *cached_cli = None;
-                }
-            }
-            Ok(Ok(_)) => {
-                saw_transient = true;
-                hbb_common::throttled_log!(
-                    Duration::from_secs(30),
-                    warn,
-                    "Tailscale status command failed"
-                );
-            }
-            Ok(Err(err)) => {
-                saw_transient = true;
-                hbb_common::throttled_log!(
-                    Duration::from_secs(30),
-                    warn,
-                    "Cannot run Tailscale: {err}"
-                );
-            }
-            Err(_) => {
-                saw_transient = true;
-                hbb_common::throttled_log!(
-                    Duration::from_secs(30),
-                    warn,
-                    "Tailscale status command timed out"
-                );
+            };
+            // A recovery-only sample must not advance the listener's failure counter.
+            return (now >= next_check).then_some(probe);
+        }
+        if self.pending.is_empty() {
+            let active_due = self.active_check.map_or(true, |at| now >= at)
+                && active_remotes()
+                    .lock()
+                    .is_ok_and(|active| !active.is_empty());
+            if now >= next_check || active_due {
+                self.active_check = Some(now + Duration::from_secs(10));
+                self.pending.spawn(localapi::fetch_status());
             }
         }
+        None
     }
-    if saw_transient {
-        return LocalIpProbe::TransientError;
-    }
-    hbb_common::throttled_log!(
-        Duration::from_secs(30),
-        warn,
-        "Waiting for the Tailscale CLI to be installed"
-    );
-    LocalIpProbe::Stopped
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -439,19 +481,28 @@ async fn direct_server(server: crate::server::ServerPtr) {
     let mut tracker = LocalIpTracker::default();
     let mut next_check = Instant::now();
     #[cfg(not(target_os = "android"))]
-    let mut cached_cli = None;
+    let mut desktop_poll = DesktopPoll::default();
     loop {
         let service_stopped = option2bool("stop-service", &Config::get_option("stop-service"));
         let enabled = option2bool(
             OPTION_DIRECT_SERVER,
             &Config::get_option(OPTION_DIRECT_SERVER),
         ) && !service_stopped;
-        let checked = enabled && Instant::now() >= next_check;
-        if checked {
-            #[cfg(not(target_os = "android"))]
-            let probe = local_ipv4(&mut cached_cli).await;
-            #[cfg(target_os = "android")]
-            let probe = local_ipv4().await;
+        #[cfg(not(target_os = "android"))]
+        let probe = if enabled {
+            desktop_poll.poll(next_check)
+        } else {
+            desktop_poll = DesktopPoll::default();
+            None
+        };
+        #[cfg(target_os = "android")]
+        let probe = if enabled && Instant::now() >= next_check {
+            Some(local_ipv4().await)
+        } else {
+            None
+        };
+        let checked = probe.is_some();
+        if let Some(probe) = probe {
             tracker.apply(probe);
         }
         let target = if enabled {
@@ -519,12 +570,7 @@ async fn direct_server(server: crate::server::ServerPtr) {
                             continue;
                         }
                     };
-                    if let Err(err) = stream.set_nodelay(true) {
-                        log::trace!("Cannot enable TCP_NODELAY: {err}");
-                    }
-                    if let Err(err) = enable_tcp_keepalive(&stream) {
-                        log::trace!("Cannot enable TCP keepalive: {err}");
-                    }
+                    tune_tcp(&stream);
                     let server = server.clone();
                     tokio::spawn(async move {
                         if let Err(err) = crate::server::create_tcp_connection(
@@ -582,29 +628,139 @@ mod tests {
 
     #[cfg(all(feature = "tailnet", any(unix, target_os = "windows")))]
     #[tokio::test(flavor = "current_thread")]
-    async fn accepted_stream_enables_tcp_keepalive() {
+    async fn client_and_accepted_stream_use_low_latency_socket_options() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
-        let (stream, _) = listener.accept().await.unwrap();
-        let _client_stream = client.await.unwrap();
-        enable_tcp_keepalive(&stream).unwrap();
-        #[cfg(unix)]
-        {
-            let mut val: hbb_common::libc::c_int = 0;
-            let mut len = std::mem::size_of::<hbb_common::libc::c_int>()
-                as hbb_common::libc::socklen_t;
-            let rc = unsafe {
-                hbb_common::libc::getsockopt(
-                    stream.as_raw_fd(),
-                    hbb_common::libc::SOL_SOCKET,
-                    hbb_common::libc::SO_KEEPALIVE,
-                    (&mut val as *mut hbb_common::libc::c_int).cast(),
-                    &mut len,
-                )
-            };
-            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-            assert_ne!(val, 0);
+        let (client, accepted) = tokio::join!(connect_socket(addr, 3000), listener.accept());
+        let (server, _) = accepted.unwrap();
+        tune_tcp(&server);
+        for stream in [client.unwrap(), server] {
+            assert!(stream.nodelay().unwrap());
+            #[cfg(unix)]
+            {
+                use hbb_common::libc::*;
+                let get = |level, name| {
+                    let mut val: c_int = 0;
+                    let mut len = std::mem::size_of::<c_int>() as socklen_t;
+                    let rc = unsafe {
+                        getsockopt(
+                            stream.as_raw_fd(),
+                            level,
+                            name,
+                            (&mut val as *mut c_int).cast(),
+                            &mut len,
+                        )
+                    };
+                    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+                    val
+                };
+                assert_ne!(get(SOL_SOCKET, SO_KEEPALIVE), 0);
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let idle = TCP_KEEPALIVE;
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                let idle = TCP_KEEPIDLE;
+                assert_eq!(get(IPPROTO_TCP, idle), 10);
+                assert_eq!(get(IPPROTO_TCP, TCP_KEEPINTVL), 3);
+            }
+            #[cfg(windows)]
+            {
+                use winapi::um::winsock2::{getsockopt, SOL_SOCKET, SO_KEEPALIVE};
+                let mut value = 0i32;
+                let mut len = std::mem::size_of_val(&value) as i32;
+                let rc = unsafe {
+                    getsockopt(
+                        stream.as_raw_socket() as _,
+                        SOL_SOCKET,
+                        SO_KEEPALIVE,
+                        (&mut value as *mut i32).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_ne!(value, 0);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+    #[test]
+    fn relay_recovery_threshold_backoff_and_reset() {
+        let start = Instant::now();
+        let ip = Ipv4Addr::new(100, 64, 1, 2);
+        let mut tracker = RelayRecoveryTracker::default();
+        let mut active = HashMap::from([(ip.to_string(), vec![1])]);
+        let mut status: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running", "Peer": {"key": {"OS": "linux", "TailscaleIPs": [ip.to_string()], "Active": true, "Relay": "tok"}}
+        })).unwrap();
+        let mut observe = |t, status: &Status, active: &HashMap<_, _>, fire| {
+            let peers = tracker.update(start + Duration::from_secs(t), active, status);
+            assert_eq!(peers, if fire { vec![ip] } else { vec![] }, "at {t}s");
+        };
+        for (sec, fire) in [
+            (0, false),
+            (19, false),
+            (20, true),
+            (199, false),
+            (200, true),
+            (799, false),
+            (800, true),
+            (2599, false),
+            (2600, true),
+            (4399, false),
+            (4400, true),
+        ] {
+            observe(sec, &status, &active, fire);
+        }
+        status.peers.get_mut("key").unwrap().cur_addr = "192.0.2.1:42".into();
+        observe(4401, &status, &active, false);
+        status.peers.get_mut("key").unwrap().cur_addr.clear();
+        observe(4402, &status, &active, false);
+        observe(4422, &status, &active, true);
+        active.clear();
+        observe(4423, &status, &active, false);
+        active.insert(ip.to_string(), vec![2]);
+        observe(4450, &status, &active, false);
+        observe(4470, &status, &active, true);
+        // Even a disconnect/reconnect between polls starts a new streak.
+        active.insert(ip.to_string(), vec![3]);
+        observe(4500, &status, &active, false);
+        observe(4520, &status, &active, true);
+    }
+
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
+    #[test]
+    fn relay_recovery_only_counts_continuous_active_desktop_sessions() {
+        let start = Instant::now();
+        let ip = Ipv4Addr::new(100, 64, 1, 2);
+        let active = HashMap::from([(ip.to_string(), vec![1])]);
+        let mut tracker = RelayRecoveryTracker::default();
+        let mut t = start;
+        for (os, is_active, relay, registered, delay, fire) in [
+            ("Android", true, "tok", true, 0, false),
+            ("Android", true, "tok", true, 20, false),
+            ("iOS", true, "tok", true, 20, false),
+            ("iOS", true, "tok", true, 20, false),
+            ("macOS", true, "tok", false, 20, false),
+            ("macOS", true, "tok", false, 20, false),
+            ("macOS", true, "tok", true, 20, false),
+            ("macOS", false, "tok", true, 19, false),
+            ("macOS", true, "tok", true, 2, false),
+            ("macOS", true, "", true, 19, false),
+            ("macOS", true, "tok", true, 2, false),
+            ("macOS", true, "tok", true, 20, true),
+        ] {
+            let status = serde_json::from_value(serde_json::json!({
+                "BackendState": "Running", "Peer": {"key": {
+                    "TailscaleIPs": [if registered { ip.to_string() } else { "100.64.1.3".into() }],
+                    "OS": os, "Active": is_active, "Relay": relay
+                }}
+            }))
+            .unwrap();
+            t += Duration::from_secs(delay);
+            assert_eq!(
+                tracker.update(t, &active, &status),
+                if fire { vec![ip] } else { vec![] }
+            );
         }
     }
 
@@ -665,29 +821,31 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
     #[test]
     fn status_uses_only_running_local_device() {
-        let status = br#"{"BackendState":"Running","Self":{"TailscaleIPs":["fd7a:115c:a1e0::1","100.88.1.2"]},"Peer":{"x":{"TailscaleIPs":["100.77.1.2"]}}}"#;
+        let status = br#"{"BackendState":"Running","Self":{"ID":"self","UserID":42,"TailscaleIPs":["fd7a:115c:a1e0::1","100.88.1.2"]},"Peer":{"x":{"TailscaleIPs":["100.77.1.2"]}}}"#;
         assert_eq!(
-            status_ipv4(status).unwrap(),
+            status_ipv4(&serde_json::from_slice(status).unwrap()),
             Some(Ipv4Addr::new(100, 88, 1, 2))
         );
         assert_eq!(
-            status_ipv4(br#"{"BackendState":"Stopped","Self":{"TailscaleIPs":["100.88.1.2"]}}"#)
-                .unwrap(),
+            status_ipv4(&serde_json::from_slice(br#"{"BackendState":"Stopped","Self":{"ID":"self","UserID":42,"TailscaleIPs":["100.88.1.2"]}}"#)
+                .unwrap()),
             None
         );
     }
 
+    #[cfg(all(feature = "tailnet", not(target_os = "android")))]
     #[test]
     fn status_does_not_fall_back_to_other_addresses() {
         for status in [
-            br#"{"BackendState":"Running","Self":{"TailscaleIPs":["192.168.1.2"]}}"#.as_slice(),
+            br#"{"BackendState":"Running","Self":{"ID":"self","UserID":42,"TailscaleIPs":["192.168.1.2"]}}"#.as_slice(),
             br#"{"BackendState":"Running","Self":null}"#.as_slice(),
         ] {
-            assert_eq!(status_ipv4(status).unwrap(), None);
+            assert_eq!(status_ipv4(&serde_json::from_slice(status).unwrap()), None);
         }
-        assert!(status_ipv4(b"not JSON").is_err());
+        assert!(serde_json::from_slice::<Status>(b"not JSON").is_err());
     }
 
     #[test]

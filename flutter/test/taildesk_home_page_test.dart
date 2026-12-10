@@ -114,4 +114,50 @@ void main() {
     await tester.tap(find.byTooltip('探测直连'));
     expect(probed, isTrue);
   });
+
+  testWidgets('relayed desktop offers one rebind action while idle',
+      (tester) async {
+    int retries = 0;
+    Future<void> show(String os,
+        {bool online = true,
+        String curAddr = '',
+        String relay = 'tok',
+        bool probing = false}) =>
+        tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: TaildeskDeviceTile(
+              device: TailnetDevice(
+                id: 'peer',
+                name: 'peer',
+                address: '100.82.7.4',
+                os: os,
+                online: online,
+                curAddr: curAddr,
+                relay: relay,
+              ),
+              onConnect: () {},
+              onRebind: () => retries++,
+              probing: probing,
+            ),
+          ),
+        ));
+
+    await show('macOS');
+    final action = find.byTooltip('重新打洞');
+    await tester.tap(action);
+    expect(retries, 1);
+    await show('windows', probing: true);
+    await tester.tap(action);
+    expect(retries, 1);
+    await show('linux', curAddr: '192.0.2.1:42');
+    expect(action, findsNothing);
+    await show('linux', relay: '');
+    expect(action, findsNothing);
+    await show('linux', online: false);
+    expect(action, findsNothing);
+    for (final os in ['Android', 'iOS']) {
+      await show(os);
+      expect(action, findsNothing);
+    }
+  });
 }

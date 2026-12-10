@@ -438,15 +438,13 @@ impl Client {
         }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
+            let target = check_port(peer, RELAY_PORT + 1);
+            #[cfg(feature = "tailnet")]
+            let stream = crate::tailnet::connect_direct(target, CONNECT_TIMEOUT).await?;
+            #[cfg(not(feature = "tailnet"))]
+            let stream = connect_tcp_local(target, None, CONNECT_TIMEOUT).await?;
             return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (stream, true, None, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));

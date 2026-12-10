@@ -184,7 +184,7 @@ jobs:
       - name: Build tailnet core and TailDesk UI
         run: python scripts/taildesk.py build
       - name: Test the shipped tailnet core
-        run: cargo test --locked --release --lib --features flutter,tailnet,hwcodec tailnet::tests
+        run: cargo test --locked --release --lib --features flutter,tailnet,hwcodec tailnet
       - name: Archive macOS application
         if: runner.os == 'macOS'
         shell: bash

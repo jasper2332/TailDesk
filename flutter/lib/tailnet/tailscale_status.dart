@@ -36,6 +36,12 @@ class TailnetDevice {
   });
 
   bool get isDirect => curAddr.isNotEmpty;
+
+  bool get canRebind =>
+      online &&
+      !isDirect &&
+      relay.isNotEmpty &&
+      const {'windows', 'macos', 'darwin', 'linux'}.contains(os.toLowerCase());
 }
 
 class TailnetPingResult {
@@ -200,6 +206,46 @@ class TailnetStatus {
           backendState: 'NotInstalled',
           error: '未找到可用的 Tailscale 命令，请先安装并登录 Tailscale，然后刷新。',
         );
+  }
+
+  static Future<bool> rebind() =>
+      _runAction(['debug', 'rebind'], const Duration(seconds: 3));
+
+  static Future<void> warmUpPeer(String address) async {
+    if (!isTailnetAddress(address)) return;
+    await _runAction(['ping', '-c', '1', '--timeout=1s', address],
+        const Duration(milliseconds: 1200));
+  }
+
+  static Future<bool> _runAction(List<String> args, Duration budget) {
+    final clock = Stopwatch()..start();
+    Future<bool> run() async {
+      for (final executable in _cliCandidates()) {
+        if (clock.elapsed >= budget) return false;
+        try {
+          final process = await Process.start(executable, args,
+              environment:
+                  Platform.isMacOS ? const {'TAILSCALE_BE_CLI': '1'} : null);
+          try {
+            final results = await Future.wait<Object?>([
+              process.exitCode,
+              process.stdout.drain<void>(),
+              process.stderr.drain<void>(),
+            ]).timeout(budget - clock.elapsed);
+            return results.first == 0;
+          } on TimeoutException {
+            process.kill();
+            return false;
+          }
+        } on ProcessException {
+          continue;
+        }
+      }
+      return false;
+    }
+
+    // Process.start itself may outlast the connection's warm-up budget.
+    return run().timeout(budget, onTimeout: () => false);
   }
 
   static Future<TailnetPingResult> pingPeer(String address) async {

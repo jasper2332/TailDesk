@@ -60,9 +60,12 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
     }
   }
 
-  Future<void> _probe(TailnetDevice device) async {
+  Future<void> _probe(TailnetDevice device, {bool rebind = false}) async {
     if (_probing.contains(device.address)) return;
     setState(() => _probing.add(device.address));
+    if (rebind && !await TailnetStatus.rebind()) {
+      _message('重新打洞未成功，正在探测当前连接。');
+    }
     final result = await TailnetStatus.pingPeer(device.address);
     if (!mounted) return;
     setState(() {
@@ -87,6 +90,12 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
       return;
     }
     try {
+      if (isTaildesk &&
+          _status!.peers
+              .any((peer) => peer.address == target && !peer.isDirect)) {
+        await TailnetStatus.warmUpPeer(target);
+        if (!mounted) return;
+      }
       await widget.onConnect(target);
     } catch (_) {
       _message('无法打开远控连接，请检查对方是否已启动 TailDesk。');
@@ -215,6 +224,7 @@ class _TaildeskHomePageState extends State<TaildeskHomePage> {
                 ping: _pings[device.address],
                 probing: _probing.contains(device.address),
                 onProbe: () => _probe(device),
+                onRebind: isTaildesk ? () => _probe(device, rebind: true) : null,
                 onConnect: () => _connect(device.address),
               )),
         const SizedBox(height: 24),
@@ -282,6 +292,7 @@ class TaildeskDeviceTile extends StatelessWidget {
   final TailnetPingResult? ping;
   final bool probing;
   final VoidCallback? onProbe;
+  final VoidCallback? onRebind;
 
   const TaildeskDeviceTile({
     super.key,
@@ -290,6 +301,7 @@ class TaildeskDeviceTile extends StatelessWidget {
     this.ping,
     this.probing = false,
     this.onProbe,
+    this.onRebind,
   });
 
   IconData _deviceIcon() {
@@ -339,6 +351,12 @@ class TaildeskDeviceTile extends StatelessWidget {
                 tooltip: '探测直连',
                 onPressed: probing ? null : onProbe,
                 icon: const Icon(Icons.network_ping, size: 18),
+              ),
+            if (device.canRebind && onRebind != null)
+              IconButton(
+                tooltip: '重新打洞',
+                onPressed: probing ? null : onRebind,
+                icon: const Icon(Icons.sync, size: 18),
               ),
             FilledButton(
               onPressed: device.online ? onConnect : null,

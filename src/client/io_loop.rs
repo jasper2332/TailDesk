@@ -72,6 +72,8 @@ use std::{
 };
 
 pub struct Remote<T: InvokeUiSession> {
+    #[cfg(feature = "tailnet")]
+    engine: crate::taildesk::TaildeskEngine,
     handler: Session<T>,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
@@ -130,6 +132,8 @@ impl<T: InvokeUiSession> Remote<T> {
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
         Self {
+            #[cfg(feature = "tailnet")]
+            engine: crate::taildesk::TaildeskEngine::begin_round(&handler),
             handler,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
@@ -416,6 +420,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 Some(self.video_format.clone())
                             };
                             self.handler.update_quality_status(QualityStatus {
+                                #[cfg(feature = "tailnet")]
+                                taildesk: Some({
+                                    let lc = self.handler.lc.read().unwrap();
+                                    self.engine.status(&lc)
+                                }),
                                 speed: Some(speed),
                                 fps,
                                 chroma,
@@ -1697,6 +1706,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    let received = std::time::Instant::now();
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
@@ -1716,11 +1726,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .send(MediaData::VideoFrame(Box::new((vf, received))))
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
+                        if video_queue.force_push((vf, received)).is_some() {
                             drop(video_queue);
                             self.handler.refresh_video(display as _);
                         } else {
@@ -1756,6 +1766,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
+                        #[cfg(feature = "tailnet")]
+                        self.engine.peer_info(&pi);
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -2330,7 +2342,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
-                        self.handler.handle_peer_switch_display(&s);
+                        #[cfg(feature = "tailnet")]
+                        let auto_fit = self.engine.switch_display(&s);
+                        #[cfg(not(feature = "tailnet"))]
+                        let auto_fit = false;
+                        self.handler.handle_peer_switch_display(&s, auto_fit);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
                         }
@@ -2566,6 +2582,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
+                    #[cfg(feature = "tailnet")]
+                    self.engine.peer_info(&pi);
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
                 }
@@ -2906,20 +2924,24 @@ impl<T: InvokeUiSession> Remote<T> {
             display,
             video_receiver,
             video_queue,
+            #[cfg(feature = "tailnet")]
+            self.engine.clone(),
             decode_fps,
             self.chroma.clone(),
             discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
-                  pixelbuffer: bool| {
+                  pixelbuffer: bool,
+                  frame_id: Option<u64>| {
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
-                    handler.on_rgba(display, data);
-                } else {
-                    #[cfg(all(feature = "vram", feature = "flutter"))]
-                    handler.on_texture(display, _texture);
+                    return handler.on_rgba(display, data, frame_id);
                 }
+                #[cfg(all(feature = "vram", feature = "flutter"))]
+                return handler.on_texture(display, _texture, frame_id);
+                #[cfg(not(all(feature = "vram", feature = "flutter")))]
+                false
             },
         );
         self.video_threads.insert(display, video_thread);
@@ -3143,7 +3165,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<(VideoFrame, std::time::Instant)>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,

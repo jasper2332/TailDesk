@@ -52,9 +52,12 @@ class TailnetDevice {
       const {'windows', 'macos', 'darwin', 'linux'}.contains(os.toLowerCase());
 }
 
+enum TailnetPingViaKind { timeout, direct, derp, peerRelay, tsmp }
+
 class TailnetPingResult {
   final bool ok;
   final bool direct;
+  final TailnetPingViaKind kind;
   final String via;
   final String? latency;
   final String message;
@@ -62,44 +65,93 @@ class TailnetPingResult {
   const TailnetPingResult({
     required this.ok,
     required this.direct,
+    TailnetPingViaKind? kind,
     required this.via,
     this.latency,
     required this.message,
-  });
+  }) : kind = kind ??
+            (!ok
+                ? TailnetPingViaKind.timeout
+                : (direct
+                    ? TailnetPingViaKind.direct
+                    : TailnetPingViaKind.derp));
+
+  static final _pongLine = RegExp(
+    r'pong\s+from\s+.+?\s+via\s+(\S+)\s+in\s+(\S+)',
+    caseSensitive: false,
+  );
+  static final _derpVia = RegExp(r'^DERP\(([^)]+)\)$', caseSensitive: false);
+  static final _peerRelayVia =
+      RegExp(r'^peer-relay\(([^)]+)\)$', caseSensitive: false);
+  static final _tsmpVia = RegExp(r'^TSMP$', caseSensitive: false);
 
   factory TailnetPingResult.parse(String output) {
-    final match = RegExp(
-      r'pong\s+from\s+.+?\s+via\s+(\S+)\s+in\s+(\S+)',
-      caseSensitive: false,
-    ).firstMatch(output);
-    if (match == null) {
-      return const TailnetPingResult(
-        ok: false,
-        direct: false,
-        via: '',
-        message: '探测超时（未响应）',
-      );
-    }
-    final via = match.group(1)!;
-    final latency = match.group(2)!;
-    final derp = RegExp(r'^DERP\(([^)]+)\)$', caseSensitive: false).firstMatch(via);
-    if (derp != null) {
-      final region = derp.group(1)!;
-      return TailnetPingResult(
+    TailnetPingResult? directMatch;
+    TailnetPingResult? relayMatch;
+    TailnetPingResult? tsmpMatch;
+
+    for (final line in const LineSplitter().convert(output)) {
+      final match = _pongLine.firstMatch(line);
+      if (match == null) continue;
+      final via = match.group(1)!;
+      final latency = match.group(2)!;
+      final derp = _derpVia.firstMatch(via);
+      if (derp != null) {
+        final region = derp.group(1)!;
+        relayMatch = TailnetPingResult(
+          ok: true,
+          direct: false,
+          kind: TailnetPingViaKind.derp,
+          via: region,
+          latency: latency,
+          message: '中继($region) $latency',
+        );
+        continue;
+      }
+      final peerRelay = _peerRelayVia.firstMatch(via);
+      if (peerRelay != null) {
+        final target = peerRelay.group(1)!;
+        relayMatch = TailnetPingResult(
+          ok: true,
+          direct: false,
+          kind: TailnetPingViaKind.peerRelay,
+          via: target,
+          latency: latency,
+          message: '节点中继($target) $latency',
+        );
+        continue;
+      }
+      if (_tsmpVia.hasMatch(via)) {
+        tsmpMatch = TailnetPingResult(
+          ok: true,
+          direct: false,
+          kind: TailnetPingViaKind.tsmp,
+          via: 'TSMP',
+          latency: latency,
+          message: '隧道可达(TSMP) $latency',
+        );
+        continue;
+      }
+      directMatch = TailnetPingResult(
         ok: true,
-        direct: false,
-        via: region,
+        direct: true,
+        kind: TailnetPingViaKind.direct,
+        via: via,
         latency: latency,
-        message: '中继($region) $latency',
+        message: '直连 $latency',
       );
     }
-    return TailnetPingResult(
-      ok: true,
-      direct: true,
-      via: via,
-      latency: latency,
-      message: '直连 $latency',
-    );
+
+    return directMatch ??
+        relayMatch ??
+        tsmpMatch ??
+        const TailnetPingResult(
+          ok: false,
+          direct: false,
+          kind: TailnetPingViaKind.timeout,
+          via: '',
+          message: '探测超时（未响应）',
+        );
   }
 }
 
@@ -347,19 +399,79 @@ class TailnetStatus {
     return run().timeout(budget, onTimeout: () => false);
   }
 
-  static Future<TailnetPingResult> pingPeer(String address) async {
+  static final Map<String, Future<TailnetPingResult>> _inflightProbes = {};
+
+  static Future<TailnetPingResult> pingPeer(String address) =>
+      _runPing(['ping', '-c', '1', '--timeout=3s', address],
+          const Duration(seconds: 5), address);
+
+  static Future<TailnetPingResult> warmUpAndProbePeer(
+    String address, {
+    Duration budget = const Duration(seconds: 12),
+  }) {
+    if (!isTailnetAddress(address)) {
+      return Future.value(const TailnetPingResult(
+        ok: false,
+        direct: false,
+        kind: TailnetPingViaKind.timeout,
+        via: '',
+        message: '无效的 Tailscale 地址',
+      ));
+    }
+    return _inflightProbes[address] ??= _doWarmUpAndProbe(address, budget)
+        .whenComplete(() => _inflightProbes.remove(address));
+  }
+
+  static Future<TailnetPingResult> _doWarmUpAndProbe(
+      String address, Duration budget) async {
+    final clock = Stopwatch()..start();
+    var best = await _runPing(['ping', '-c', '1', '--timeout=2s', address],
+        const Duration(seconds: 3), address);
+    if (best.direct || clock.elapsed >= budget) return best;
+
+    await _runPing(['ping', '--tsmp', '-c', '1', '--timeout=2s', address],
+        const Duration(seconds: 3), address);
+
+    while (clock.elapsed < budget) {
+      final remaining = budget - clock.elapsed;
+      if (remaining < const Duration(milliseconds: 500)) break;
+      await Future.delayed(remaining < const Duration(seconds: 1)
+          ? remaining
+          : const Duration(seconds: 1));
+      if (clock.elapsed >= budget) break;
+      final stepBudget = budget - clock.elapsed;
+      final probe = await _runPing(
+        ['ping', '-c', '1', '--timeout=2s', address],
+        stepBudget < const Duration(seconds: 3)
+            ? stepBudget
+            : const Duration(seconds: 3),
+        address,
+      );
+      if (probe.direct) return probe;
+      if (probe.ok) {
+        best = probe;
+      }
+    }
+    return best;
+  }
+
+  static Future<TailnetPingResult> _runPing(
+    List<String> args,
+    Duration timeout,
+    String address,
+  ) async {
     if (!isTailnetAddress(address)) {
       return const TailnetPingResult(
         ok: false,
         direct: false,
+        kind: TailnetPingViaKind.timeout,
         via: '',
         message: '无效的 Tailscale 地址',
       );
     }
     for (final executable in _cliCandidates()) {
       try {
-        final process = await Process.start(
-            executable, ['ping', '-c', '1', '--timeout=3s', address],
+        final process = await Process.start(executable, args,
             environment:
                 Platform.isMacOS ? const {'TAILSCALE_BE_CLI': '1'} : null);
         final outputFuture = process.stdout.transform(utf8.decoder).join();
@@ -369,7 +481,7 @@ class TailnetStatus {
             outputFuture,
             stderrFuture,
             process.exitCode,
-          ]).timeout(const Duration(seconds: 5));
+          ]).timeout(timeout);
           final combined = '${result[0]}\n${result[1]}';
           final parsed = TailnetPingResult.parse(combined);
           if (parsed.ok || result[2] != 0) {
@@ -381,6 +493,7 @@ class TailnetStatus {
           return const TailnetPingResult(
             ok: false,
             direct: false,
+            kind: TailnetPingViaKind.timeout,
             via: '',
             message: '探测超时（未响应）',
           );
@@ -392,6 +505,7 @@ class TailnetStatus {
     return const TailnetPingResult(
       ok: false,
       direct: false,
+      kind: TailnetPingViaKind.timeout,
       via: '',
       message: '未找到 Tailscale 命令',
     );

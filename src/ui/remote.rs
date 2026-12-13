@@ -292,12 +292,12 @@ impl InvokeUiSession for SciterHandler {
         self.call("adaptSize", &make_args!());
     }
 
-    fn on_rgba(&self, _display: usize, rgba: &mut scrap::ImageRgb) {
+    fn on_rgba(&self, _display: usize, rgba: &mut scrap::ImageRgb, _frame_id: Option<u64>) -> bool {
         VIDEO
             .lock()
             .unwrap()
             .as_mut()
-            .map(|v| v.render_frame(&rgba.raw).ok());
+            .is_some_and(|v| v.render_frame(&rgba.raw).is_ok())
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/tailnet/taildesk_health.dart';
 import 'package:flutter_hbb/tailnet/taildesk_home_page.dart';
 import 'package:flutter_hbb/tailnet/tailscale_status.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -176,5 +177,75 @@ void main() {
       await show(os);
       expect(action, findsNothing);
     }
+  });
+
+  testWidgets('direct peer status overrides stale non-direct cached ping and normalizes :21118',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaildeskDeviceTile(
+          device: const TailnetDevice(
+            id: 'pc',
+            name: 'work-pc',
+            address: '100.82.7.4',
+            os: 'windows',
+            online: true,
+            curAddr: '112.32.131.201:22328',
+          ),
+          ping: const TailnetPingResult(
+            ok: true,
+            direct: false,
+            kind: TailnetPingViaKind.derp,
+            via: 'tok',
+            latency: '82ms',
+            message: '中继(tok) 82ms',
+          ),
+          onConnect: () {},
+        ),
+      ),
+    ));
+
+    expect(find.text('100.82.7.4 · 网络在线 · 直连'), findsOneWidget);
+    expect(find.text('100.82.7.4 · 中继(tok) 82ms'), findsNothing);
+
+    String? connectedTo;
+    await tester.binding.setSurfaceSize(const Size(1000, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaildeskHomePage(
+          onConnect: (addr) async => connectedTo = addr,
+          onHostingChanged: (_) async {},
+          onSetPassword: () {},
+          onSecurity: () {},
+          onStartService: () {},
+          hostingEnabled: true,
+          trustOwner: false,
+          onTrustOwnerChanged: (_) async {},
+          serviceStopped: false,
+          setupHelp: const SizedBox.shrink(),
+          health: TaildeskHealthChecks(
+            loadStatus: () async => const TailnetStatus(
+              backendState: 'Running',
+              self: TailnetDevice(
+                id: 'self',
+                name: 'ly',
+                address: '100.82.7.4',
+                os: 'windows',
+                online: true,
+              ),
+            ),
+            checkTun: () async => false,
+          ),
+        ),
+      ),
+    ));
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField), '100.80.1.2:21118');
+    await tester.tap(find.text('连接电脑'));
+    await tester.pump();
+    expect(connectedTo, '100.80.1.2');
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

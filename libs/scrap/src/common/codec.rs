@@ -267,9 +267,26 @@ impl Encoder {
             .find(|(_, count)| *count == max_count)
             .unwrap_or((PreferCodec::Auto.into(), 0));
         let preference = most_frequent.enum_value_or(PreferCodec::Auto);
+        #[cfg(feature = "tailnet")]
+        let preference = if preference == PreferCodec::VP9
+            && decodings.values().any(|d| {
+                d.ability_vp9 == 0 || d.prefer != PreferCodec::VP9.into()
+            })
+        {
+            // A shared encoder cannot switch one viewer to I444. The other
+            // viewers must not lose their negotiated hardware codec.
+            PreferCodec::Auto
+        } else {
+            preference
+        };
 
         // auto: h265 > h264 > av1/vp9/vp8
-        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
+        // TailDesk's static refinement works with VP9. Prefer it over CPU AV1
+        // on auto when every viewer can decode it, after both hardware paths.
+        let prefer_vp9 = cfg!(feature = "tailnet")
+            && !decodings.is_empty()
+            && decodings.values().all(|peer| peer.ability_vp9 > 0);
+        let av1_test = !prefer_vp9 && Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
         let mut auto_codec = if av1_useable && av1_test {
             CodecFormat::AV1
         } else {
@@ -281,7 +298,7 @@ impl Encoder {
         if h265_useable {
             auto_codec = CodecFormat::H265;
         }
-        if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
+        if !prefer_vp9 && matches!(auto_codec, CodecFormat::VP9 | CodecFormat::AV1) {
             let mut system = System::new();
             system.refresh_memory();
             if vp8_useable && system.total_memory() <= 4 * 1024 * 1024 * 1024 {
@@ -625,6 +642,43 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    // Report the successfully initialized decoder. An H.26x RAM decoder
+    // can have a software FFmpeg context even when hardware is enabled.
+    #[cfg(feature = "tailnet")]
+    pub fn taildesk_decoder(&self) -> (&'static str, bool) {
+        #[cfg(feature = "vram")]
+        if self.h264_vram.is_some() || self.h265_vram.is_some() {
+            return ("D3D11VA (VRAM)", true);
+        }
+        #[cfg(feature = "hwcodec")]
+        if let Some(decoder) = self.h264_ram.as_ref().or(self.h265_ram.as_ref()) {
+            use hwcodec::ffmpeg::AVHWDeviceType::*;
+            return match decoder.info.hwdevice {
+                AV_HWDEVICE_TYPE_NONE => ("FFmpeg (CPU)", false),
+                AV_HWDEVICE_TYPE_D3D11VA => ("D3D11VA (RAM)", true),
+                AV_HWDEVICE_TYPE_VIDEOTOOLBOX => ("VideoToolbox", true),
+                AV_HWDEVICE_TYPE_CUDA => ("CUDA", true),
+                AV_HWDEVICE_TYPE_DXVA2 => ("DXVA2", true),
+                AV_HWDEVICE_TYPE_MEDIACODEC => ("MediaCodec", true),
+                AV_HWDEVICE_TYPE_QSV => ("QSV", true),
+                AV_HWDEVICE_TYPE_VAAPI => ("VAAPI", true),
+                _ => ("FFmpeg (HW)", true),
+            };
+        }
+        #[cfg(feature = "mediacodec")]
+        if self.h264_media_codec.is_some() || self.h265_media_codec.is_some() {
+            // Creation by MIME type can also select a software component.
+            return ("MediaCodec (unverified)", false);
+        }
+        if self.vp8.is_some() || self.vp9.is_some() {
+            return ("libvpx", false);
+        }
+        if self.av1.is_some() {
+            return ("libaom", false);
+        }
+        ("unavailable", false)
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb

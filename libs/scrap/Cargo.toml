@@ -10,6 +10,8 @@ authors = ["Ram <quadrupleslap@gmail.com>"]
 edition = "2018"
 
 [features]
+tailnet = []
+screencapturekit = []
 wayland = ["gstreamer", "gstreamer-app", "gstreamer-video", "dbus", "tracing", "zbus"]
 # `drm` is a pure runtime-dlopen backend: rustdesk loads `libdrmtap.so.0` at runtime (`drmtap_dl.rs`)
 # and NEVER link-time links it, so the graceful PipeWire fallback when the .so or EGL is absent is
@@ -24,7 +26,7 @@ drm = ["wayland", "base/wayland_probe"]
 mediacodec = ["ndk"]
 linux-pkg-config = ["dep:pkg-config"]
 hwcodec = ["dep:hwcodec"]
-vram = ["hwcodec/vram"]
+vram = ["hwcodec", "hwcodec/vram"]
 
 [dependencies]
 cfg-if = "1.0"
@@ -56,6 +58,9 @@ ndk-context = "0.1"
 repng = "0.2"
 docopt = "1.1"
 quest = "0.3"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [build-dependencies]
 target_build_utils = "0.3"

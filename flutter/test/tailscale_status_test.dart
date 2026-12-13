@@ -132,6 +132,43 @@ void main() {
         'ping "100.82.7.4" timed out\n2026/12/08 11:40:53 no reply');
     expect(timeout.ok, isFalse);
     expect(timeout.direct, isFalse);
+    expect(timeout.kind, TailnetPingViaKind.timeout);
     expect(timeout.message, '探测超时（未响应）');
+  });
+
+  test('does not classify TSMP or peer-relay as direct and prefers real direct lines',
+      () {
+    final tsmp = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via TSMP in 19ms');
+    expect(tsmp.ok, isTrue);
+    expect(tsmp.direct, isFalse);
+    expect(tsmp.kind, TailnetPingViaKind.tsmp);
+    expect(tsmp.via, 'TSMP');
+    expect(tsmp.message, '隧道可达(TSMP) 19ms');
+
+    final peerRelay = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via peer-relay(112.32.1.2:41641) in 27ms');
+    expect(peerRelay.ok, isTrue);
+    expect(peerRelay.direct, isFalse);
+    expect(peerRelay.kind, TailnetPingViaKind.peerRelay);
+    expect(peerRelay.via, '112.32.1.2:41641');
+    expect(peerRelay.message, '节点中继(112.32.1.2:41641) 27ms');
+
+    final upgraded = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via DERP(tok) in 82ms\n'
+        'pong from ly-1 (100.82.7.4) via 112.32.131.201:22328 in 9ms');
+    expect(upgraded.ok, isTrue);
+    expect(upgraded.direct, isTrue);
+    expect(upgraded.kind, TailnetPingViaKind.direct);
+    expect(upgraded.latency, '9ms');
+
+    final relayBeforeTsmp = TailnetPingResult.parse(
+        'pong from ly-1 (100.82.7.4) via DERP(tok) in 80ms\n'
+        'pong from ly-1 (100.82.7.4) via TSMP in 25ms');
+    expect(relayBeforeTsmp.direct, isFalse);
+    expect(relayBeforeTsmp.kind, TailnetPingViaKind.derp);
+
+    expect(taildeskPeerAddress('100.80.1.2:21118'), '100.80.1.2');
+    expect(taildeskPeerAddress('100.80.1.2:21119'), isNull);
   });
 }

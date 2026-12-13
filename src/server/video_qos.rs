@@ -419,7 +419,23 @@ impl VideoQoS {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
+            #[cfg(feature = "tailnet")]
+            let previous_cap = user.fps_cap();
             user.custom_fps = Some(fps);
+            #[cfg(feature = "tailnet")]
+            {
+                // Re-probe on a healthy switch from text to the faster profiles.
+                // Repeated options and congestion must not reset the brakes.
+                if user.fps_cap() > previous_cap
+                    && user.delay.fps == Some(previous_cap)
+                    && user.delay.good_samples >= 2
+                    && user.delay.stall_reference_fps.is_none()
+                    && user.delay.fps_before_congestion.is_none()
+                {
+                    user.delay.startup_good_samples = 0;
+                }
+                self.adjust_fps();
+            }
         }
     }
 
@@ -967,6 +983,22 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_profiles_reprobe_a_healthy_link_and_respect_viewer_limits() {
+        let mut qos = stable_qos();
+        qos.user_custom_fps(1, 60);
+        qos.user_network_delay(1, 10);
+        assert!(qos.fps() < 60);
+        qos.user_network_delay(1, 10);
+        assert_eq!(qos.fps(), 60);
+        qos.user_custom_fps(1, 30);
+        assert_eq!(qos.fps(), 30);
+        qos.user_auto_adjust_fps(1, 20);
+        qos.user_custom_fps(1, 60);
+        assert_eq!(qos.fps(), 20);
     }
 
     mod adaptation;

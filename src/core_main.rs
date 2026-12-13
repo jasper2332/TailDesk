@@ -217,6 +217,11 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         std::thread::spawn(move || crate::start_server(false, no_server));
     } else {
+        if !crate::taildesk::TaildeskEngine::allows_cloud()
+            && matches!(args[0].as_str(), "--get-id" | "--set-id" | "--config" | "--assign" | "--deploy" | "--update")
+        {
+            return None;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
         // Example: `sudo rustdesk --option custom-rendezvous-server` should query the
@@ -772,7 +777,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
                     param_array.push(format!("password={password}"));
                 }
             }
-            "--relay" => {
+            "--relay" if crate::taildesk::TaildeskEngine::allows_cloud() => {
                 param_array.push(format!("relay=true"));
             }
             // inner

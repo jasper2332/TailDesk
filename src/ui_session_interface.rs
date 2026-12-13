@@ -599,7 +599,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_audit_server(&self, typ: String) -> String {
-        if LocalConfig::get_option("access_token").is_empty() {
+        if crate::get_local_option("access_token").is_empty() {
             return "".to_owned();
         }
         crate::get_audit_server(
@@ -661,6 +661,10 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        #[cfg(feature = "tailnet")]
+        if crate::taildesk::TaildeskEngine::set_option(self, &k, &v) {
+            return;
+        }
         let mut lc = self.lc.write().unwrap();
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
@@ -1347,7 +1351,7 @@ impl<T: InvokeUiSession> Session<T> {
         let cloned = self.clone();
 
         // override only if true
-        if true == force_relay {
+        if crate::taildesk::TaildeskEngine::allows_cloud() && force_relay {
             let mut lc = self.lc.write().unwrap();
             lc.force_relay = true;
             // An explicit retry-via-relay is a decision about this peer, not transport
@@ -1593,9 +1597,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     #[inline]
-    pub fn handle_peer_switch_display(&self, display: &SwitchDisplay) {
+    pub fn handle_peer_switch_display(&self, display: &SwitchDisplay, auto_fit: bool) {
         self.ui_handler.switch_display(display);
-        self.set_custom_resolution(display);
+        if !auto_fit {
+            self.set_custom_resolution(display);
+        }
     }
 
     #[inline]
@@ -1613,7 +1619,7 @@ impl<T: InvokeUiSession> Session<T> {
         self.change_resolution(display, w, h);
     }
 
-    fn do_change_resolution(&self, display: i32, width: i32, height: i32) {
+    pub(crate) fn do_change_resolution(&self, display: i32, width: i32, height: i32) {
         let mut misc = Misc::new();
         let resolution = Resolution {
             width,
@@ -1763,7 +1769,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_block_input_state(&self, on: bool);
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
-    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    // Return whether a frame reached a renderer. Dropped frames have no presentation receipt.
+    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb, frame_id: Option<u64>) -> bool;
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
@@ -1777,7 +1784,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn get_rgba(&self, display: usize) -> *const u8;
     fn next_rgba(&self, display: usize);
     #[cfg(all(feature = "vram", feature = "flutter"))]
-    fn on_texture(&self, display: usize, texture: *mut c_void);
+    fn on_texture(&self, display: usize, texture: *mut c_void, frame_id: Option<u64>) -> bool;
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn set_current_display(&self, disp_idx: i32);
     #[cfg(feature = "flutter")]
@@ -1820,7 +1827,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
         let direct = self.lc.read().unwrap().direct;
         let received = self.lc.read().unwrap().received;
-        let retry_for_relay = direct == Some(true) && !received;
+        let retry_for_relay = crate::taildesk::TaildeskEngine::allows_cloud() && direct == Some(true) && !received;
         let retry = check_if_retry(msgtype, title, text, retry_for_relay);
         self.ui_handler.msgbox(msgtype, title, text, link, retry);
     }
@@ -1997,8 +2004,12 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
-    let key = crate::get_key(false).await;
+    let token = crate::get_local_option("access_token");
+    let key = if crate::taildesk::TaildeskEngine::allows_cloud() {
+        crate::get_key(false).await
+    } else {
+        String::new()
+    };
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();

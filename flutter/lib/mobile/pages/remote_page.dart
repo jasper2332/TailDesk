@@ -15,6 +15,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/taildesk_session_adapter.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
@@ -22,6 +23,11 @@ import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
+import '../../tailnet/taildesk_android_page.dart';
+import '../../tailnet/taildesk_android_remote_controls.dart';
+import '../../tailnet/taildesk_session_path.dart';
+import '../../tailnet/taildesk_telemetry.dart';
+import '../../tailnet/tailscale_status.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
@@ -101,6 +107,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
+  bool _showTaildeskKeyBar = false;
+  TaildeskSessionAdapter? _taildeskAdapter;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -120,6 +128,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (const bool.fromEnvironment('TAILDESK')) {
+      final peerAddress = taildeskPeerAddress(widget.id);
+      if (peerAddress != null) {
+        gFFI.taildeskPath = TaildeskSessionPathController(
+          peerAddress: peerAddress,
+          readPath: () => bind.sessionGetCommon(
+            sessionId: sessionId,
+            key: kTaildeskPathKey,
+            param: '',
+          ),
+        );
+      }
+      _taildeskAdapter = TaildeskSessionAdapter(ffi: gFFI, peerId: widget.id);
+    }
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -143,6 +165,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (const bool.fromEnvironment('TAILDESK')) {
+        gFFI.taildeskPath?.start();
+        _taildeskAdapter?.attachPresentTracker();
+        unawaited(_taildeskAdapter?.refreshOptions());
+      }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -192,6 +219,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // down. The reconnect then re-attaches to the leaked session and is stuck on
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
+    if (const bool.fromEnvironment('TAILDESK')) {
+      unawaited(inputModel.releaseTaildeskModifiers());
+      _taildeskAdapter?.dispose();
+      _taildeskAdapter = null;
+      final path = gFFI.taildeskPath;
+      if (path != null) {
+        unawaited(path.finish());
+        path.dispose();
+        gFFI.taildeskPath = null;
+      }
+    }
     unawaited(bind.sessionClose(sessionId: sessionId));
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
@@ -222,8 +260,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      trySyncClipboard();
+    if (state != AppLifecycleState.resumed) {
+      if (const bool.fromEnvironment('TAILDESK')) {
+        unawaited(inputModel.releaseTaildeskModifiers());
+      }
+      return;
+    }
+    trySyncClipboard();
+    if (const bool.fromEnvironment('TAILDESK')) {
+      unawaited(gFFI.taildeskPath?.refresh());
+      unawaited(gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId));
     }
   }
 
@@ -479,17 +525,47 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  Widget _bottomWidget() {
+    if (const bool.fromEnvironment('TAILDESK')) {
+      if (!_showTaildeskKeyBar || gFFI.ffiModel.pi.displays.isEmpty) {
+        return const Offstage();
+      }
+      final isMacPeer = gFFI.ffiModel.pi.platform == kPeerPlatformMacOS;
+      return TaildeskAndroidKeyBar(
+        isMacPeer: isMacPeer,
+        ctrl: inputModel.ctrl,
+        alt: inputModel.alt,
+        shift: inputModel.shift,
+        command: inputModel.command,
+        onCtrlChanged: (v) => setState(() => inputModel.ctrl = v),
+        onAltChanged: (v) => setState(() => inputModel.alt = v),
+        onShiftChanged: (v) => setState(() => inputModel.shift = v),
+        onCommandChanged: (v) => setState(() => inputModel.command = v),
+        onSendKey: (vk) => inputModel.inputKey(vk),
+        onCopy: () => sendPrompt(isMacPeer, 'VK_C'),
+        onPaste: () => sendPrompt(isMacPeer, 'VK_V'),
+        onUndo: () => sendPrompt(isMacPeer, 'VK_Z'),
+        onReleaseAll: () {
+          unawaited(inputModel.releaseTaildeskModifiers());
+          setState(() {});
+        },
+        onClose: () => setState(() => _showTaildeskKeyBar = false),
+      );
+    }
+    return _showGestureHelp
+        ? getGestureHelp()
+        : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+            ? getBottomAppBar()
+            : Offstage());
+  }
 
   @override
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final showActionButton = const bool.fromEnvironment('TAILDESK')
+        ? keyboardIsVisible
+        : (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -599,6 +675,72 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _openTaildeskControlSheet() async {
+    final adapter = _taildeskAdapter;
+    if (adapter == null) return;
+    setState(() => _showEdit = false);
+    await adapter.refreshOptions();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => ListenableBuilder(
+        listenable: adapter,
+        builder: (ctx, _) {
+          final s = adapter.buildToolbarState();
+          return TaildeskAndroidControlSheet(
+            profile: s.profile,
+            touchMode: gFFI.ffiModel.touchMode,
+            viewStyle: s.viewStyle,
+            displays: s.displays,
+            canChangeResolution: s.canChangeResolution,
+            showKeyBar: _showTaildeskKeyBar,
+            showDiagnostics: s.showDiagnostics,
+            muted: s.muted,
+            onSelectQuality: adapter.setQuality,
+            onTouchModeChanged: (v) async {
+              if (gFFI.ffiModel.touchMode != v) {
+                gFFI.ffiModel.toggleTouchMode();
+                await bind.mainSetLocalOption(
+                    key: kOptionTouchMode, value: v ? 'Y' : 'N');
+                if (mounted) setState(() {});
+              }
+            },
+            onViewStyleChanged: adapter.setViewStyle,
+            onSwitchDisplay: (index) {
+              adapter.switchDisplay(index);
+              Navigator.pop(sheetContext);
+            },
+            onFitResolution: () {
+              final size = MediaQuery.sizeOf(context);
+              final dpr = MediaQuery.devicePixelRatioOf(context);
+              adapter.fitDisplayResolution(size, dpr);
+              Navigator.pop(sheetContext);
+            },
+            onToggleKeyBar: () {
+              setState(() => _showTaildeskKeyBar = !_showTaildeskKeyBar);
+              Navigator.pop(sheetContext);
+            },
+            onOpenKeyboard: () {
+              Navigator.pop(sheetContext);
+              openKeyboard();
+            },
+            onToggleDiagnostics: adapter.toggleDiagnostics,
+            onToggleMute: adapter.toggleMute,
+            onReleaseModifiers: () {
+              adapter.releaseModifiers();
+              Navigator.pop(sheetContext);
+            },
+            onDisconnect: () {
+              Navigator.pop(sheetContext);
+              clientClose(sessionId, gFFI);
+            },
+          );
+        },
+      ),
+    );
+  }
+
   Widget getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
     return BottomAppBar(
@@ -608,82 +750,110 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
-          Row(
-              children: <Widget>[
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.clear),
-                      onPressed: () {
-                        clientClose(sessionId, gFFI);
-                      },
-                    ),
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.tv),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showOptions(context, widget.id, gFFI.dialogManager);
-                      },
-                    )
-                  ] +
-                  (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
-                      ? []
-                      : gFFI.ffiModel.isPeerAndroid
-                          ? [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: const Icon(Icons.build),
-                                onPressed: () => gFFI.dialogManager
-                                    .toggleMobileActionsOverlay(ffi: gFFI),
-                              )
-                            ]
-                          : [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: Icon(gFFI.ffiModel.touchMode
-                                    ? Icons.touch_app
-                                    : Icons.mouse),
-                                onPressed: () => setState(
-                                    () => _showGestureHelp = !_showGestureHelp),
-                              ),
-                            ]) +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                  children: <Widget>[
+                        IconButton(
+                          color: Colors.white,
+                          icon: Icon(Icons.clear),
+                          onPressed: () {
+                            clientClose(sessionId, gFFI);
+                          },
+                        ),
+                        IconButton(
+                          color: Colors.white,
+                          icon: Icon(Icons.tv),
+                          onPressed: () {
+                            setState(() => _showEdit = false);
+                            showOptions(context, widget.id, gFFI.dialogManager);
+                          },
+                        ),
+                        if (const bool.fromEnvironment('TAILDESK')) ...[
+                          IconButton(
+                            color: Colors.white,
+                            tooltip: '画质模式',
+                            icon: const Icon(Icons.tune),
+                            onPressed: _openTaildeskControlSheet,
+                          ),
+                          IconButton(
+                            color: Colors.white,
+                            tooltip: '性能诊断',
+                            icon: const Icon(Icons.speed),
+                            onPressed: () async {
+                              await bind.sessionToggleOption(
+                                sessionId: sessionId,
+                                value: 'show-quality-monitor',
+                              );
+                              await gFFI.qualityMonitorModel
+                                  .checkShowQualityMonitor(sessionId);
+                            },
+                          ),
+                        ],
+                      ] +
+                      (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
+                          ? []
+                          : gFFI.ffiModel.isPeerAndroid
+                              ? [
+                                  IconButton(
+                                      color: Colors.white,
+                                      icon: Icon(Icons.keyboard),
+                                      onPressed: openKeyboard),
+                                  IconButton(
                                     color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
+                                    icon: const Icon(Icons.build),
+                                    onPressed: () => gFFI.dialogManager
+                                        .toggleMobileActionsOverlay(ffi: gFFI),
+                                  )
+                                ]
+                              : [
+                                  IconButton(
+                                      color: Colors.white,
+                                      icon: Icon(Icons.keyboard),
+                                      onPressed: openKeyboard),
+                                  IconButton(
+                                    color: Colors.white,
+                                    icon: Icon(gFFI.ffiModel.touchMode
+                                        ? Icons.touch_app
+                                        : Icons.mouse),
+                                    onPressed: () => setState(() =>
+                                        _showGestureHelp = !_showGestureHelp),
+                                  ),
+                                ]) +
+                      (isWeb || (isAndroid && isTaildeskControllerOnly)
+                          ? []
+                          : <Widget>[
+                              futureBuilder(
+                                  future: gFFI.invokeMethod("get_value",
+                                      "KEY_IS_SUPPORT_VOICE_CALL"),
+                                  hasData: (isSupportVoiceCall) => IconButton(
+                                        color: Colors.white,
+                                        icon: isAndroid && isSupportVoiceCall
+                                            ? SvgPicture.asset(
+                                                'assets/chat.svg',
+                                                colorFilter: ColorFilter.mode(
+                                                    Colors.white,
+                                                    BlendMode.srcIn))
+                                            : Icon(Icons.message),
+                                        onPressed: () => isAndroid &&
+                                                isSupportVoiceCall
                                             ? showChatOptions(widget.id)
                                             : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
-                  [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                    ),
-                  ]),
+                                      ))
+                            ]) +
+                      [
+                        IconButton(
+                          color: Colors.white,
+                          icon: Icon(Icons.more_vert),
+                          onPressed: () {
+                            setState(() => _showEdit = false);
+                            showActions(widget.id);
+                          },
+                        ),
+                      ]),
+            ),
+          ),
           Obx(() => IconButton(
                 color: Colors.white,
                 icon: Icon(Icons.expand_more),
@@ -763,6 +933,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           } else {
             paints.add(FloatingMouseWidgets(
               ffi: gFFI,
+            ));
+          }
+          if (const bool.fromEnvironment('TAILDESK') &&
+              gFFI.ffiModel.pi.displays.isNotEmpty) {
+            paints.add(TaildeskAndroidFloatingOrb(
+              onTap: _openTaildeskControlSheet,
             ));
           }
           return paints;
@@ -1098,6 +1274,11 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
                 },
               ),
           active: _more),
+      if (const bool.fromEnvironment('TAILDESK'))
+        wrap('松键', () {
+          unawaited(inputModel.releaseTaildeskModifiers());
+          setState(() {});
+        }),
     ];
     final fn = <Widget>[
       SizedBox(width: 9999),

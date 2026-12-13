@@ -22,6 +22,18 @@ enum Chroma {
   I444 = 1;
 }
 
+// Durations are measured on the host's monotonic clock. Zero means unavailable.
+message TaildeskTiming {
+  uint64 frame_id = 1;
+  uint64 capture_us = 2;
+  uint64 convert_us = 3;
+  uint64 encode_us = 4;
+  uint64 queue_us = 5;
+  string encoder = 6;
+  bool hw_encode = 7;
+  string profile = 8;
+}
+
 message VideoFrame {
   oneof union {
     EncodedVideoFrames vp9s = 6;
@@ -33,6 +45,7 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  TaildeskTiming taildesk_timing = 100;
 }
 
 message DisplayInfo {
@@ -700,6 +713,7 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  string taildesk_profile = 100;
 }
 
 message TestDelay {
@@ -872,6 +886,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    bool taildesk_release_modifiers = 100;
   }
 }
 

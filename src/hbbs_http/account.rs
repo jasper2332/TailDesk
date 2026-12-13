@@ -366,6 +366,9 @@ impl OidcSession {
         uuid: String,
         remember_me: bool,
     ) {
+        if !crate::taildesk::TaildeskEngine::allows_cloud() {
+            return;
+        }
         let auth_attempt = OIDC_SESSION.write().unwrap().start_auth_attempt();
         Self::wait_stop_querying();
         {
@@ -395,6 +398,14 @@ impl OidcSession {
     }
 
     pub fn get_result() -> AuthResult {
+        if !crate::taildesk::TaildeskEngine::allows_cloud() {
+            return AuthResult {
+                state_msg: REQUESTING_ACCOUNT_AUTH.to_owned(),
+                failed_msg: super::CLOUD_DISABLED.to_owned(),
+                url: None,
+                auth_body: None,
+            };
+        }
         OIDC_SESSION.read().unwrap().get_result_()
     }
 }

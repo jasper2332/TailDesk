@@ -377,6 +377,9 @@ pub async fn create_relay_connection(
     ipv4: bool,
     meta: ConnectionMeta,
 ) {
+    if !crate::taildesk::TaildeskEngine::allows_cloud() {
+        return;
+    }
     if let Err(err) = create_relay_connection_(
         server,
         relay_server,

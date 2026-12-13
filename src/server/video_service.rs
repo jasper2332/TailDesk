@@ -65,6 +65,8 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+#[cfg(feature = "tailnet")]
+mod taildesk;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -203,6 +205,25 @@ impl VideoFrameController {
         }
     }
 
+    fn note_fetched(
+        &self,
+        fetched: &mut HashSet<i32>,
+        id: i32,
+        instant: Option<Instant>,
+    ) {
+        // The notifier survives encoder restarts. A late event from a previous
+        // frame or a different subscriber cannot free the current send slot.
+        // A missing timestamp is the disconnect notification.
+        #[cfg(feature = "tailnet")]
+        if !self.send_conn_ids.contains(&id) || instant.is_some_and(|tm| tm < self.cur) {
+            return;
+        }
+        if let Some(tm) = instant {
+            log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+        }
+        fetched.insert(id);
+    }
+
     #[tokio::main(flavor = "current_thread")]
     async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
@@ -229,10 +250,7 @@ impl VideoFrameController {
                 // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
             }
             Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
+                self.note_fetched(fetched_conn_ids, id, instant);
             }
             Ok(None) => {
                 // this branch would never be reached
@@ -240,10 +258,7 @@ impl VideoFrameController {
         }
         while !receiver_guard.is_empty() {
             if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
+                self.note_fetched(fetched_conn_ids, id, instant);
             }
         }
     }
@@ -815,8 +830,12 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        #[cfg(feature = "tailnet")]
+        let capture_started = Instant::now();
         let res = match c.frame(spf) {
             Ok(frame) => {
+                #[cfg(feature = "tailnet")]
+                let captured = Instant::now();
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
@@ -866,8 +885,22 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    #[cfg(feature = "tailnet")]
+                    let convert_started = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    #[cfg(feature = "tailnet")]
+                    let input_time = taildesk::InputTime {
+                        capture: captured.duration_since(capture_started),
+                        // Texture conversion, if any, occurs inside the VRAM
+                        // encoder and cannot be isolated by this API.
+                        convert: match &frame {
+                            EncodeInput::YUV(_) => convert_started.elapsed(),
+                            _ => Duration::ZERO,
+                        },
+                    };
                     static_refresh.on_frame(&frame);
+                    #[cfg(feature = "tailnet")]
+                    static_refresh.on_motion(captured, crate::taildesk::TaildeskEngine::active_profile());
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -880,6 +913,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        #[cfg(feature = "tailnet")]
+                        (&mut static_refresh.measurements, input_time),
                     )?;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
@@ -946,6 +981,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
+                            #[cfg(feature = "tailnet")]
+                            (&mut static_refresh.measurements, Default::default()),
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1006,10 +1043,17 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
+        // Wait before the next capture. DXGI coalesces updates and Quartz
+        // replaces its pending surface, so a slow send costs capture ticks,
+        // without dropping interdependent encoded packets.
         let mut fetched_conn_ids = HashSet::new();
         let timeout_millis = 3_000u64;
         let wait_begin = Instant::now();
         while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+            #[cfg(feature = "tailnet")]
+            if frame_controller.send_conn_ids.is_empty() || !sp.ok() {
+                break;
+            }
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
@@ -1117,7 +1161,22 @@ fn get_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            let vram = {
+                let device = c.device();
+                // A RAM encoder may have negotiated H.26x even with DXGI
+                // disabled, or on a display lacking a usable D3D11 device.
+                if cfg!(feature = "tailnet")
+                    && (!scrap::codec::enable_vram_option(true)
+                        || device.device.is_null()
+                        || device.luid == 0)
+                {
+                    None
+                } else {
+                    VRamEncoder::try_get(&device, negotiated_codec)
+                }
+            };
+            #[cfg(feature = "vram")]
+            if let Some(feature) = vram {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
@@ -1286,6 +1345,7 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    #[cfg(feature = "tailnet")] measurement: (&mut taildesk::Measurements, taildesk::InputTime),
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1300,7 +1360,11 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    #[cfg(feature = "tailnet")]
+    let result = measurement.0.encode(encoder, frame, ms, measurement.1);
+    #[cfg(not(feature = "tailnet"))]
+    let result = encoder.encode_to_message(frame, ms);
+    match result {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
@@ -1576,6 +1640,23 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::refresh_allowed;
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_only_the_current_send_can_resume_capture() {
+        use super::{Duration, HashSet, VideoFrameController};
+        let mut controller = VideoFrameController::new(0);
+        controller.send_conn_ids = HashSet::from([3, 4]);
+        let mut ready = HashSet::new();
+        controller.note_fetched(&mut ready, 3, Some(controller.cur - Duration::from_millis(1)));
+        controller.note_fetched(&mut ready, 8, Some(controller.cur));
+        assert!(ready.is_empty());
+        controller.note_fetched(&mut ready, 3, Some(controller.cur));
+        controller.note_fetched(&mut ready, 3, Some(controller.cur));
+        assert_eq!(ready.len(), 1);
+        controller.note_fetched(&mut ready, 4, None);
+        assert_eq!(ready, controller.send_conn_ids);
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

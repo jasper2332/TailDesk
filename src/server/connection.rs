@@ -244,6 +244,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    #[cfg(feature = "tailnet")]
+    cursor: crate::taildesk::CursorSlot,
 }
 
 struct InputMouse {
@@ -260,6 +262,8 @@ enum MessageInput {
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Key((KeyEvent, bool)),
+    #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+    ReleaseModifiers,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
     BlockOn,
@@ -429,7 +433,7 @@ pub struct Connection {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(any(target_os = "android", all(not(feature = "tailnet"), not(target_os = "ios"))))]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -471,7 +475,13 @@ pub struct Connection {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            #[cfg(feature = "tailnet")]
+            cursor: Default::default(),
+        }
     }
 }
 
@@ -483,6 +493,12 @@ impl Subscriber for ConnInner {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
+        #[cfg(feature = "tailnet")]
+        if matches!(&msg.union, Some(message::Union::CursorPosition(_)))
+            && !self.cursor.publish(&msg)
+        {
+            return;
+        }
         // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
         let tx_by_video = match &msg.union {
             Some(message::Union::VideoFrame(_)) => true,
@@ -569,11 +585,7 @@ impl Connection {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Self {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner: ConnInner::new(id, Some(tx), Some(tx_video)),
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -640,7 +652,7 @@ impl Connection {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(any(target_os = "android", all(not(feature = "tailnet"), not(target_os = "ios"))))]
             pressed_modifiers: Default::default(),
             closed: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -714,9 +726,11 @@ impl Connection {
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
+        #[cfg(feature = "tailnet")]
+        let mut wire = crate::taildesk::TaildeskEngine::transport(Duration::from_millis(SEND_TIMEOUT_VIDEO));
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -742,6 +756,10 @@ impl Connection {
         }
 
         loop {
+            #[cfg(feature = "tailnet")]
+            let write_busy = wire.busy();
+            #[cfg(not(feature = "tailnet"))]
+            let write_busy = false;
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -810,6 +828,10 @@ impl Connection {
                             log::info!("Change permission {} -> {}", name, enabled);
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+                                if !enabled {
+                                    conn.release_pressed_modifiers();
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 if let Some(s) = conn.server.upgrade() {
                                     s.write().unwrap().subscribe(
@@ -1028,7 +1050,26 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = async {
+                    #[cfg(feature = "tailnet")]
+                    {
+                        wire.next(&mut conn.stream).await
+                    }
+                    #[cfg(not(feature = "tailnet"))]
+                    {
+                        conn.stream.next().await
+                    }
+                } => {
+                    #[cfg(feature = "tailnet")]
+                    let res = match res {
+                        crate::taildesk::WireEvent::Received(data) => data,
+                        crate::taildesk::WireEvent::Flushed => {
+                            if let Some((display, queued)) = wire.flushed() {
+                                video_service::notify_video_frame_fetched(display, id, Some(queued.into()));
+                            }
+                            continue;
+                        }
+                    };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1082,21 +1123,41 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                Some((instant, value)) = rx_video.recv(), if !write_busy => {
+                    #[cfg(feature = "tailnet")]
+                    match wire.send_video(&mut conn.stream, value, instant, conn.video_ack_required).await {
+                        Ok(Some((display, queued))) => {
+                            video_service::notify_video_frame_fetched(display, id, Some(queued.into()));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
+                    #[cfg(not(feature = "tailnet"))]
+                    {
+                        if !conn.video_ack_required {
+                            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            }
+                        }
+                        if let Err(err) = conn.stream.send(&value as &Message).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
                     }
                 },
-                Some((instant, value)) = rx.recv() => {
+                Some((instant, value)) = rx.recv(), if !write_busy => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
+                    #[cfg(feature = "tailnet")]
+                    if matches!(&msg.union, Some(message::Union::CursorPosition(_))) {
+                        if let Some(latest) = conn.inner.cursor.take() {
+                            msg = latest;
+                        }
+                    }
 
                     if latency > 1000 {
                         match &msg.union {
@@ -1149,6 +1210,14 @@ impl Connection {
                     }
 
                     let msg: &Message = &msg;
+                    #[cfg(feature = "tailnet")]
+                    if conn.is_authed_remote_conn() {
+                        if let Err(err) = wire.send_control(&mut conn.stream, msg).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        continue;
+                    }
                     if let Err(err) = conn.stream.send(msg).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
@@ -1196,7 +1265,7 @@ impl Connection {
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                    if !write_busy && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
@@ -1257,7 +1326,7 @@ impl Connection {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender, _id: i32) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1279,7 +1348,13 @@ impl Connection {
                             mouse_input.show_cursor,
                         );
                     }
+                    #[cfg(feature = "tailnet")]
+                    MessageInput::ReleaseModifiers => taildesk_modifiers::release(_id),
                     MessageInput::Key((mut msg, press)) => {
+                        #[cfg(feature = "tailnet")]
+                        if taildesk_modifiers::handle(_id, &msg) {
+                            continue;
+                        }
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1329,6 +1404,8 @@ impl Connection {
                 }
             }
         }
+        #[cfg(feature = "tailnet")]
+        taildesk_modifiers::release(_id);
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -2300,7 +2377,7 @@ impl Connection {
                 s.try_add_monitor_service(self.display_idx);
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
                 #[cfg(feature = "tailnet")]
-                crate::tailnet::replace_remote_connection(&mut s, self.inner.id(), &self.ip);
+                crate::taildesk::TaildeskEngine::connected(self.inner.id(), &self.ip);
             }
         }
     }
@@ -3003,8 +3080,7 @@ impl Connection {
                 },
             );
 
-            if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
-            {
+            if !crate::taildesk::TaildeskEngine::accepts_login_target(&lr.username) {
                 self.send_login_error(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
                 return false;
@@ -3075,7 +3151,7 @@ impl Connection {
             #[cfg(all(feature = "tailnet", not(target_os = "android")))]
             let skip_password = match self.tailnet_peer {
                 Some(peer)
-                    if !skip_password && crate::tailnet::is_trusted_tailnet_owner(peer).await =>
+                    if !skip_password && crate::taildesk::TaildeskEngine::trusted_owner(peer).await =>
                 {
                     if !self.check_failure(0).await.1 {
                         return true;
@@ -3392,6 +3468,7 @@ impl Connection {
                             me.press
                         };
 
+                        #[cfg(not(feature = "tailnet"))]
                         if let Some(key) = key {
                             if is_press {
                                 self.pressed_modifiers.insert(key);
@@ -3924,6 +4001,12 @@ impl Connection {
                     _ => {}
                 },
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+                    Some(misc::Union::TaildeskReleaseModifiers(true)) => {
+                        if self.authed_conn_type() == Some(AuthConnType::Remote) {
+                            self.release_pressed_modifiers();
+                        }
+                    }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
                     }
@@ -4949,6 +5032,10 @@ impl Connection {
     }
 
     async fn update_options(&mut self, o: &OptionMessage) {
+        #[cfg(feature = "tailnet")]
+        if self.is_authed_remote_conn() {
+            crate::taildesk::TaildeskEngine::set_viewer_profile(self.inner.id(), &o.taildesk_profile);
+        }
         log::info!("Option update: {:?}", o);
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
@@ -5077,6 +5164,10 @@ impl Connection {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+                if self.disable_keyboard {
+                    self.release_pressed_modifiers();
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5332,6 +5423,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+        self.release_pressed_modifiers();
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -5743,7 +5836,14 @@ impl Connection {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(all(feature = "tailnet", not(any(target_os = "android", target_os = "ios"))))]
+    fn release_pressed_modifiers(&self) {
+        if self.tx_input.send(MessageInput::ReleaseModifiers).is_err() {
+            log::trace!("Input thread already stopped");
+        }
+    }
+
+    #[cfg(not(any(feature = "tailnet", target_os = "android", target_os = "ios")))]
     fn release_pressed_modifiers(&mut self) {
         for modifier in self.pressed_modifiers.iter() {
             rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
@@ -6017,7 +6117,8 @@ impl Connection {
     }
 
     fn is_supported_decoding_only_option(option: &OptionMessage) -> bool {
-        option.supported_decoding.is_some()
+        option.taildesk_profile.is_empty()
+            && option.supported_decoding.is_some()
             && option.image_quality.enum_value() == Ok(ImageQuality::NotSet)
             && option.custom_image_quality == 0
             && option.custom_fps == 0
@@ -6164,7 +6265,8 @@ impl Connection {
     }
 
     fn option_has_non_view_camera_login_field(option: &OptionMessage) -> bool {
-        !(Self::is_bool_option_not_set(option.lock_after_session_end)
+        !(option.taildesk_profile.is_empty()
+            && Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
             && Self::is_bool_option_not_set(option.block_input)
@@ -6179,7 +6281,8 @@ impl Connection {
     }
 
     fn option_has_non_terminal_login_field(option: &OptionMessage) -> bool {
-        option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
+        !option.taildesk_profile.is_empty()
+            || option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || option.custom_image_quality != 0
             || option.custom_fps != 0
             || option.supported_decoding.is_some()
@@ -6235,6 +6338,7 @@ impl Connection {
             Some(misc::Union::ChatMessage(_)) => "misc.chat_message",
             Some(misc::Union::SwitchDisplay(_)) => "misc.switch_display",
             Some(misc::Union::Option(_)) => "misc.option",
+            Some(misc::Union::TaildeskReleaseModifiers(_)) => "misc.release_modifiers",
             Some(misc::Union::AudioFormat(_)) => "misc.audio_format",
             Some(misc::Union::CaptureDisplays(_)) => "misc.capture_displays",
             Some(misc::Union::ClientRecordStatus(_)) => "misc.client_record_status",
@@ -6787,7 +6891,9 @@ impl Default for PortableState {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(feature = "tailnet")]
+        crate::taildesk::TaildeskEngine::remove_viewer(self.inner.id());
+        #[cfg(not(any(feature = "tailnet", target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
         if let Some(s) = self.terminal_generic_service.as_ref() {
@@ -7109,7 +7215,7 @@ mod raii {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
             #[cfg(feature = "tailnet")]
-            crate::tailnet::unregister_remote_connection(self.0);
+            crate::taildesk::TaildeskEngine::disconnected(self.0);
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS
                 .lock()
@@ -7610,6 +7716,27 @@ mod test {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn taildesk_commands_are_scoped_to_remote_control() {
+        let release = misc_msg(|misc| misc.set_taildesk_release_modifiers(true));
+        let profile = option_msg(|o| {
+            o.taildesk_profile = "text_ultra".to_owned();
+            o.supported_decoding = hbb_common::protobuf::MessageField::some(Default::default());
+        });
+        for kind in [
+            AuthConnType::ViewCamera,
+            AuthConnType::FileTransfer,
+            AuthConnType::Terminal,
+            AuthConnType::PortForward,
+        ] {
+            assert_scopes(kind, [
+                (release.clone(), Some("misc.release_modifiers")),
+                (profile.clone(), Some("misc.option")),
+            ]);
+        }
+        assert_scopes(AuthConnType::Remote, [(release, None), (profile, None)]);
     }
 
     #[test]

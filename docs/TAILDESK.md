@@ -1,4 +1,18 @@
-# TailDesk
+# TailDesk 3.0
+
+Windows 与 macOS 可互为主控和被控，Android arm64 仅作为主控。两端先连接 Tailscale。电脑端开启允许接入并设置密码，主控端选择设备或填写其 Tailscale IPv4 地址。3.0 不使用公网 RustDesk ID、会合服务或中继服务。Tailscale 仍可能选择 DERP 或 Peer Relay。
+
+- 同一来源 IP 的多个会话可以并存。键盘释放按会话处理。网络恢复时，桌面被控端复查 21118 监听，主控端对活跃设备进行限时路径探测。不会重置整台机器的 Tailscale 网络。
+- 画质、路径与诊断字段见 [3.0 会话契约](3.0-ffi-contract.md)。当前传输为 TCP。直连、实际帧率和硬件加速取决于网络、设备及驱动。
+- 桌面构建前运行 `python scripts/taildesk.py doctor`。依赖和桥就绪后运行 `python scripts/taildesk.py build`。脚本支持 `--dry-run` 查看命令。macOS 构建目标为 12.3 以上，包含 Intel 和 Apple Silicon。
+- Windows 与 macOS 使用不同的编译特性，`python scripts/taildesk.py features Windows`、`features Darwin`、`features Android` 可分别查看。Android 签名与构建见上述契约。Actions 选择 `all` 仅构建桌面，`all-with-android` 同时构建手机端。
+- 沿用基于 RustDesk 1.5.1 的 AGPL-3.0 代码和内部库名。3.0 的手动验收包括 Windows 互控、Mac 互控、跨系统双向控制及 Android 分别控制两种桌面系统。每组均检查画质切换、失焦释放、断线重连和画面恢复。
+
+---
+
+## 历史预览版说明
+
+以下内容保留用于核对历史发行包。旧版的 Android 被控、同源会话替换、全局 rebind、构建参数和验收结果仅适用于历史预览版。
 
 Windows、Mac 与 Android 双向远控，基于 RustDesk 1.5.1 二次开发，通过 Tailscale 私网连接。无需购买、部署远控服务器。Tailscale 提供组网协调与备用中继，画面与操作由本机远控客户端处理。
 

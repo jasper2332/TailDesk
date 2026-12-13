@@ -8,11 +8,12 @@ on:
         type: boolean
         default: true
       platform:
-        description: Native platform to build
+        description: Native platform (all builds desktop only, all-with-android also needs signing secrets)
         type: choice
         default: all
         options:
           - all
+          - all-with-android
           - windows-x64
           - macos-arm64
           - macos-x64
@@ -63,7 +64,7 @@ jobs:
               {"os": "macos-15-intel", "name": "macos-x64", "rust": "1.81", "triplet": "x64-osx"},
           ]
           selection = os.environ["TAILDESK_PLATFORM"]
-          selected = [item for item in platforms if selection == "all" or item["name"] == selection]
+          selected = [item for item in platforms if selection in ("all", "all-with-android") or item["name"] == selection]
           if not selected and selection != "android-arm64":
               raise SystemExit("Unsupported platform selection")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
@@ -72,6 +73,33 @@ jobs:
         run: |
           python -m py_compile scripts/taildesk.py
           PYTHONIOENCODING=cp1252 python scripts/taildesk.py --help
+          python scripts/taildesk.py check-contract
+      - name: Verify release feature selection without native SDKs
+        run: |
+          python - <<'PY'
+          import contextlib, io, tomllib
+          from pathlib import Path
+          from unittest.mock import patch
+          from scripts import taildesk
+
+          features = tomllib.loads(Path("Cargo.toml").read_text())["features"]
+          assert {"hwcodec", "scrap/vram"} <= set(features["vram"])
+          assert {"cpal/screencapturekit", "scrap/screencapturekit"} <= set(features["screencapturekit"])
+          assert "tailnet" in features["taildesk-controller"]
+          targets = [("Windows", "AMD64", "vram"), ("Darwin", "arm64", "screencapturekit"),
+                     ("Darwin", "x86_64", "screencapturekit"), ("Android", "arm64", "taildesk-controller")]
+          for host, arch, extra in targets:
+              output = io.StringIO()
+              with patch("platform.system", return_value=host), patch("platform.machine", return_value=arch), contextlib.redirect_stdout(output):
+                  result = taildesk.build_android(True) if host == "Android" else taildesk.build(True)
+              plan = output.getvalue()
+              flags = set(taildesk.FEATURES[host].split(","))
+              assert result == 0 and "--features " + taildesk.FEATURES[host] in plan
+              assert {"flutter", "tailnet", "hwcodec", extra} <= flags <= set(features)
+              assert flags & {"vram", "screencapturekit", "taildesk-controller"} == {extra}
+              assert "--build-name=3.0.0" in plan and "--dart-define=TAILDESK=true" in plan
+              assert ("--dart-define=TAILDESK_CONTROLLER_ONLY=true" in plan) == (host == "Android")
+          PY
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -100,7 +128,9 @@ jobs:
       - name: Compile complete TailDesk Dart kernel
         if: inputs.build-native
         working-directory: flutter
-        run: flutter build bundle --no-pub --target-platform=linux-x64 --dart-define=TAILDESK=true
+        run: |
+          flutter build bundle --no-pub --target-platform=linux-x64 --dart-define=TAILDESK=true
+          flutter build bundle --no-pub --target-platform=android-arm64 --dart-define=TAILDESK=true --dart-define=TAILDESK_CONTROLLER_ONLY=true
 
   bridge:
     if: inputs.build-native
@@ -146,10 +176,17 @@ jobs:
         run: |
           python -c "from pathlib import Path; Path('.cache/vcpkg-binaries').mkdir(parents=True, exist_ok=True)"
           python -m pip install cmake==4.3.0
+      - name: Compile ScreenCaptureKit bridge with the runner SDK
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -fno-modules -Werror=unguarded-availability-new \
+            -mmacosx-version-min=12.3 -c libs/scrap/src/quartz/screen_capture.m -o "$RUNNER_TEMP/td-sck.o"
       - name: Install macOS native tools
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          echo "MACOSX_DEPLOYMENT_TARGET=12.3" >> "$GITHUB_ENV"
           brew install llvm pkg-config
           if ! command -v pod >/dev/null; then brew install cocoapods; fi
           curl -fsSL https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o "$RUNNER_TEMP/nasm.zip"
@@ -189,22 +226,38 @@ jobs:
         with:
           path: ${{ github.workspace }}/.cache/vcpkg-binaries
           key: ${{ steps.vcpkg-binaries.outputs.cache-primary-key }}
+      - name: Test the shared engine and TCP transport
+        run: cargo test --locked --release -p base --test taildesk
       - name: Build tailnet core and TailDesk UI
         run: python scripts/taildesk.py build
-      - name: Test the shipped tailnet core
-        run: cargo test --locked --release --lib --features flutter,tailnet,hwcodec tailnet
+      - name: Test the shipped TailDesk core
+        shell: bash
+        run: |
+          features="$(python scripts/taildesk.py features | tr -d '\r')"
+          cargo test --locked --release --lib --features "$features" -- tailnet taildesk static_refresh
       - name: Archive macOS application
         if: runner.os == 'macOS'
         shell: bash
         run: |
           mkdir -p artifacts
-          ditto -c -k --sequesterRsrc --keepParent flutter/build/macos/Build/Products/Release/RustDesk.app "artifacts/TailDesk-${{ matrix.name }}.zip"
+          app=flutter/build/macos/Build/Products/Release/RustDesk.app
+          arch=x86_64
+          if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
+          lipo target/release/librustdesk.dylib -verify_arch "$arch"
+          lipo "$app/Contents/MacOS/RustDesk" -verify_arch "$arch"
+          otool -L target/release/librustdesk.dylib | grep -F 'ScreenCaptureKit.framework/'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 12.3
+          ditto -c -k --sequesterRsrc --keepParent "$app" "artifacts/TailDesk-${{ matrix.name }}.zip"
       - name: Archive Windows application
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          Compress-Archive -Path flutter/build/windows/x64/runner/Release/* -DestinationPath artifacts/TailDesk-windows-x64.zip
+          $release = "flutter/build/windows/x64/runner/Release"
+          foreach ($file in "rustdesk.exe", "librustdesk.dll", "dylib_virtual_display.dll", "data/flutter_assets") {
+            if (-not (Test-Path -LiteralPath "$release/$file")) { throw "Missing Windows payload $file" }
+          }
+          Compress-Archive -Path "$release/*" -DestinationPath artifacts/TailDesk-windows-x64.zip
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TailDesk-${{ matrix.name }}
@@ -212,7 +265,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: inputs.build-native && inputs.platform == 'android-arm64'
+    if: inputs.build-native && (inputs.platform == 'android-arm64' || inputs.platform == 'all-with-android')
     needs: [validate, bridge]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -265,7 +318,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/.cache/vcpkg-android"
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
-          if [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]; then
+          if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt" ]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
           fi
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -317,14 +370,17 @@ jobs:
           if any(not os.environ[name] for name in names):
               raise SystemExit("Configure the persistent TailDesk Android signing secrets before building")
           keystore = Path(os.environ["RUNNER_TEMP"]) / "taildesk-release.p12"
-          keystore.write_bytes(base64.b64decode(os.environ["KEYSTORE_BASE64"], validate=True))
+          encoded = "".join(os.environ["KEYSTORE_BASE64"].split())
+          keystore.write_bytes(base64.b64decode(encoded, validate=True))
           keystore.chmod(0o600)
-          properties = Path("flutter/android/key.properties")
+          properties = Path(os.environ["RUNNER_TEMP"]) / "taildesk-key.properties"
           properties.write_text(
               "storeFile=" + str(keystore) + "\nstoreType=PKCS12\nkeyAlias=taildesk\n"
               + "storePassword=" + os.environ["KEYSTORE_PASSWORD"] + "\n"
               + "keyPassword=" + os.environ["KEY_PASSWORD"] + "\n", encoding="utf-8")
           properties.chmod(0o600)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"TAILDESK_ANDROID_KEY_PROPERTIES={properties}\n")
       - name: Build signed TailDesk arm64 APK
         run: |
           cargo install cargo-ndk --version 3.1.2 --locked
@@ -334,9 +390,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p artifacts
-          cp flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk artifacts/TailDesk-android-arm64.apk
+          cp target/TailDesk-android-arm64.apk artifacts/
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs artifacts/TailDesk-android-arm64.apk
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging artifacts/TailDesk-android-arm64.apk > artifacts/android-package.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump xmltree artifacts/TailDesk-android-arm64.apk AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
+          if grep -Eq '\.(BootReceiver|MainService|InputService|FloatingWindowService|PermissionRequestTransparentActivity)"|android.permission.(FOREGROUND_SERVICE_MEDIA_PROJECTION|BIND_ACCESSIBILITY_SERVICE)' "$RUNNER_TEMP/manifest.txt"; then
+            echo "::error::Android controller APK contains a remote host component"
+            exit 1
+          fi
           python - <<'PY'
           from pathlib import Path
           import struct
@@ -344,6 +405,7 @@ jobs:
 
           metadata = Path("artifacts/android-package.txt").read_text()
           assert "package: name='io.taildesk.android'" in metadata, metadata
+          assert "versionName='3.0.0'" in metadata, metadata
           assert "application-label:'TailDesk'" in metadata, metadata
           with zipfile.ZipFile("artifacts/TailDesk-android-arm64.apk") as apk:
               alignments = []
@@ -378,4 +440,4 @@ jobs:
       - name: Remove runner signing material
         if: always()
         shell: bash
-        run: rm -f "$RUNNER_TEMP/taildesk-release.p12" flutter/android/key.properties
+        run: rm -f "$RUNNER_TEMP/taildesk-release.p12" "$RUNNER_TEMP/taildesk-key.properties"

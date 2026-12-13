@@ -276,6 +276,9 @@ pub struct RendezvousMediator {
 
 impl RendezvousMediator {
     pub fn restart() {
+        if !crate::taildesk::TaildeskEngine::allows_cloud() {
+            return;
+        }
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         MANUAL_RESTART_NOTIFY.notify_waiters();
@@ -284,7 +287,7 @@ impl RendezvousMediator {
 
     #[cfg(feature = "tailnet")]
     pub async fn start_all() {
-        crate::tailnet::start().await;
+        crate::taildesk::TaildeskEngine::start().await;
     }
 
     #[cfg(not(feature = "tailnet"))]
@@ -384,6 +387,7 @@ impl RendezvousMediator {
     }
 
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
+        crate::hbbs_http::require_cloud()?;
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
@@ -606,6 +610,7 @@ impl RendezvousMediator {
     }
 
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
+        crate::hbbs_http::require_cloud()?;
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
@@ -1745,6 +1750,15 @@ mod tests {
     };
     use hbb_common::protobuf::Message as _;
 
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_restart_leaves_the_legacy_mediator_idle() {
+        RendezvousMediator::restart();
+        assert!(!MANUAL_RESTARTED.load(Ordering::SeqCst));
+        assert!(!SHOULD_EXIT.load(Ordering::SeqCst));
+    }
+
+    #[cfg(not(feature = "tailnet"))]
     #[tokio::test]
     async fn manual_restart_interrupts_retry_wait() {
         const WAKE_TIMEOUT: Duration = Duration::from_secs(1);

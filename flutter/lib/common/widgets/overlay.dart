@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../consts.dart';
+import '../../tailnet/taildesk_diagnostics_overlay.dart';
 import '../../tailnet/taildesk_session_path.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
@@ -586,45 +587,59 @@ class QualityMonitor extends StatelessWidget {
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(
-          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
-                  .show
-              ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
-                  padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(150),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.parent.target?.taildeskPath
-                          case final path?)
-                        ListenableBuilder(
-                          listenable: path,
-                          builder: (_, __) => path.path == TaildeskPath.unknown
-                              ? const SizedBox.shrink()
-                              : _row('Path', path.label,
-                                  rightColor: path.path == TaildeskPath.direct
-                                      ? Colors.green
-                                      : Colors.orange),
-                        ),
-                      if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink()));
+          builder: (context, qualityMonitorModel, child) {
+            if (!qualityMonitorModel.show) {
+              return const SizedBox.shrink();
+            }
+            if (const bool.fromEnvironment('TAILDESK')) {
+              final path = qualityMonitorModel.parent.target?.taildeskPath;
+              return TaildeskDiagnosticsOverlay(
+                speed: qualityMonitorModel.data.speed,
+                fps: qualityMonitorModel.data.fps,
+                delay: qualityMonitorModel.data.delay,
+                targetBitrate: qualityMonitorModel.data.targetBitrate,
+                codecFormat: qualityMonitorModel.data.codecFormat,
+                chroma: qualityMonitorModel.data.chroma,
+                telemetry: qualityMonitorModel.data.taildesk,
+                pathController: path,
+                onRetryDirect: path?.triggerRebind,
+              );
+            }
+            return Container(
+              constraints: BoxConstraints(maxWidth: 200),
+              padding: const EdgeInsets.all(8),
+              color: MyTheme.canvasColor.withAlpha(150),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                  _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                  // let delay be 0 if fps is 0
+                  _row(
+                      "Delay",
+                      "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                      rightColor: Colors.green),
+                  _row("Target Bitrate",
+                      "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                  _row("Codec", qualityMonitorModel.data.codecFormat ?? '-'),
+                  _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                  if (qualityMonitorModel.parent.target?.taildeskPath
+                      case final path?)
+                    ListenableBuilder(
+                      listenable: path,
+                      builder: (_, __) => path.path == TaildeskPath.unknown
+                          ? const SizedBox.shrink()
+                          : _row('Path', path.label,
+                              rightColor: path.path == TaildeskPath.direct
+                                  ? Colors.green
+                                  : Colors.orange),
+                    ),
+                  if (qualityMonitorModel.webrtcTransport != null)
+                    _row("Transport", qualityMonitorModel.webrtcTransport!),
+                ],
+              ),
+            );
+          }));
 }
 
 class BlockableOverlayState extends OverlayKeyState {

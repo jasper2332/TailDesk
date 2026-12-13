@@ -26,7 +26,7 @@ fn null_as_default<'de, T: Deserialize<'de> + Default, D: Deserializer<'de>>(
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 pub(crate) struct Status {
     #[serde(rename = "BackendState")]
     pub backend_state: String,
@@ -36,7 +36,7 @@ pub(crate) struct Status {
     pub peers: HashMap<String, Peer>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 pub(crate) struct SelfNode {
     #[serde(rename = "ID")]
     pub id: String,
@@ -46,9 +46,11 @@ pub(crate) struct SelfNode {
     pub tags: Option<Vec<String>>,
     #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_as_default")]
     pub ips: Vec<String>,
+    #[serde(rename = "Addrs", default, deserialize_with = "null_as_default")]
+    pub addrs: Vec<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, serde_derive::Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub(crate) struct Peer {
     #[serde(rename = "TailscaleIPs", deserialize_with = "null_as_default")]
@@ -59,17 +61,18 @@ pub(crate) struct Peer {
     pub active: bool,
     pub cur_addr: String,
     pub relay: String,
+    pub peer_relay: String,
     pub host_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Whois {
     pub node: Node,
     pub user_profile: UserProfile,
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Node {
     #[serde(rename = "ID")]
@@ -84,14 +87,14 @@ pub(crate) struct Node {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Hostinfo {
     #[serde(default)]
     pub sharee_node: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(serde_derive::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct UserProfile {
     pub login_name: String,
@@ -286,6 +289,8 @@ async fn cli<T>(args: &[&str], decode: impl Fn(&[u8]) -> io::Result<T>) -> io::R
         };
         match result {
             Ok(value) => return Ok(value),
+            // PATH and the app bundle can refer to the same executable.
+            Err(e) if args.first() == Some(&"ping") => return Err(e),
             Err(e) => last = e,
         }
     }
@@ -309,33 +314,109 @@ pub(crate) async fn whois(peer_addr: SocketAddr) -> io::Result<Whois> {
     query(&path, &["whois", "--json", &addr]).await
 }
 
-pub(crate) async fn trigger_rebind() -> io::Result<()> {
-    match request("POST", "debug?action=rebind", |_| Ok(())).await {
-        Ok(_) => Ok(()),
-        Err(_) => cli(&["debug", "rebind"], |_| Ok(())).await,
-    }
+#[derive(Debug, PartialEq)]
+pub(super) struct PathSample {
+    pub path: &'static str,
+    pub region: Option<String>,
+    pub rtt_ms: Option<f64>,
 }
 
-pub(crate) async fn ping_peer(ip: Ipv4Addr) -> io::Result<()> {
-    #[derive(Deserialize)]
-    struct Ping {
-        #[serde(rename = "Err", default)]
-        error: String,
+#[derive(Default, serde_derive::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct Pong {
+    err: String,
+    #[serde(rename = "IsLocalIP")]
+    is_local_ip: bool,
+    latency_seconds: Option<f64>,
+    endpoint: String,
+    peer_relay: String,
+    #[serde(rename = "DERPRegionID")]
+    derp_id: u32,
+    #[serde(rename = "DERPRegionCode")]
+    region: String,
+}
+
+fn decode_pong(data: &[u8]) -> io::Result<Pong> {
+    let pong: Pong = json(data)?;
+    if pong.is_local_ip || !pong.err.is_empty() {
+        return Err(invalid("No remote pong"));
     }
+    Ok(pong)
+}
+
+fn disco_sample(data: &[u8]) -> io::Result<PathSample> {
+    let pong = decode_pong(data)?;
+    let path = if !pong.peer_relay.is_empty() {
+        "peer_relay"
+    } else if pong.derp_id != 0 {
+        "derp"
+    } else if pong.endpoint.parse::<SocketAddr>().is_ok() {
+        "direct"
+    } else {
+        return Err(invalid("No DISCO path"));
+    };
+    Ok(PathSample {
+        path,
+        region: (path == "derp" && !pong.region.is_empty()).then_some(pong.region),
+        rtt_ms: pong
+            .latency_seconds
+            .map(|s| s * 1000.)
+            .filter(|ms| ms.is_finite() && *ms >= 0.),
+    })
+}
+
+fn cli_sample(data: &[u8]) -> io::Result<PathSample> {
+    let output = String::from_utf8_lossy(data);
+    let (via, latency) = output
+        .lines()
+        .filter(|line| line.starts_with("pong from "))
+        .find_map(|line| line.rsplit_once(" via ")?.1.split_once(" in "))
+        .ok_or_else(|| invalid("No CLI pong"))?;
+    let derp = via.strip_prefix("DERP(").and_then(|s| s.strip_suffix(')'));
+    let (path, region) = if let Some(code) = derp {
+        ("derp", (!code.is_empty()).then(|| code.to_owned()))
+    } else if via.starts_with("peer-relay(") && via.ends_with(')') {
+        ("peer_relay", None)
+    } else if via.parse::<SocketAddr>().is_ok() {
+        ("direct", None)
+    } else {
+        return Err(invalid("Unknown CLI path"));
+    };
+    let rtt_ms = if let Some(ms) = latency.strip_suffix("ms") {
+        ms.parse::<f64>().ok()
+    } else {
+        latency
+            .strip_suffix('s')
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|s| s * 1000.)
+    };
+    Ok(PathSample {
+        path,
+        region,
+        rtt_ms: rtt_ms.filter(|ms| ms.is_finite() && *ms >= 0.),
+    })
+}
+
+pub(super) async fn ping_peer(ip: Ipv4Addr) -> io::Result<PathSample> {
     let path = format!("ping?ip={ip}&type=disco");
-    let ping = request("POST", &path, |data| {
-        let reply: Ping = json(data)?;
-        if reply.error.is_empty() {
-            Ok(())
-        } else {
-            Err(io::Error::other(reply.error))
-        }
-    });
-    if let Ok(Ok(())) = timeout(TIMEOUT, ping).await {
+    if let Ok(Ok(sample)) = timeout(TIMEOUT, request("POST", &path, disco_sample)).await {
+        return Ok(sample);
+    }
+    // The default CLI exit status is failure on a successful DERP-only reply.
+    cli(
+        &["ping", "--until-direct=false", "-c", "1", "--timeout=2s", &ip.to_string()],
+        cli_sample,
+    )
+    .await
+}
+
+pub(super) async fn ping_tsmp(ip: Ipv4Addr) -> io::Result<()> {
+    let path = format!("ping?ip={ip}&type=TSMP");
+    if timeout(TIMEOUT, request("POST", &path, decode_pong)).await?.is_ok() {
         return Ok(());
     }
     cli(
-        &["ping", "-c", "1", "--timeout=2s", &ip.to_string()],
+        &["ping", "--tsmp", "-c", "1", "--timeout=2s", &ip.to_string()],
         |_| Ok(()),
     )
     .await
@@ -344,6 +425,36 @@ pub(crate) async fn ping_peer(ip: Ipv4Addr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disco_requires_real_path_evidence_and_keeps_relay_rtt() {
+        let relayed = disco_sample(
+            br#"{"DERPRegionID":2,"DERPRegionCode":"tok","LatencySeconds":0.150}"#,
+        )
+        .unwrap();
+        assert_eq!(relayed.path, "derp");
+        assert_eq!(relayed.region.as_deref(), Some("tok"));
+        assert_eq!(relayed.rtt_ms, Some(150.));
+        assert_eq!(
+            relayed,
+            cli_sample(b"pong from peer (100.64.0.9) via DERP(tok) in 150ms\n").unwrap()
+        );
+        let peer = disco_sample(br#"{"PeerRelay":"192.0.2.2:42:vni:8"}"#).unwrap();
+        assert_eq!(peer.path, "peer_relay");
+        assert_eq!(peer.rtt_ms, None);
+        assert_eq!(
+            cli_sample(b"pong from peer (100.64.0.9) via peer-relay(192.0.2.2:42:vni:8) in 7ms")
+                .unwrap()
+                .path,
+            "peer_relay"
+        );
+        assert_eq!(
+            cli_sample(b"pong from peer (100.64.0.9) via [2001:db8::1]:42 in 1.2s").unwrap(),
+            disco_sample(br#"{"Endpoint":"192.0.2.1:42","LatencySeconds":1.2}"#).unwrap()
+        );
+        assert!(disco_sample(br#"{"LatencySeconds":0.001,"Relay":"tok"}"#).is_err());
+        assert!(cli_sample(b"pong from peer (100.64.0.9) via TSMP in 5ms").is_err());
+    }
 
     #[tokio::test]
     async fn reads_framed_responses_without_waiting_for_eof() {

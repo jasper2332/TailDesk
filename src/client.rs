@@ -413,6 +413,33 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "tailnet")]
+    /// Start a new connection.
+    async fn _start(
+        peer: &str,
+        _key: &str,
+        _token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+    ) -> ResultType<(
+        (
+            Stream,
+            bool,
+            Option<Vec<u8>>,
+            Option<KcpStream>,
+            &'static str,
+        ),
+        (i32, String),
+        bool,
+    )> {
+        if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
+            bail!("Incoming only mode");
+        }
+        let stream = crate::taildesk::TaildeskEngine::connect(peer, CONNECT_TIMEOUT).await?;
+        Ok(((stream, true, None, None, "TCP"), (0, String::new()), false))
+    }
+
+    #[cfg(not(feature = "tailnet"))]
     /// Start a new connection.
     async fn _start(
         peer: &str,
@@ -431,18 +458,11 @@ impl Client {
         (i32, String),
         bool,
     )> {
-        #[cfg(feature = "tailnet")]
-        crate::tailnet::validate_peer(peer)?;
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
-        // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
-            let target = check_port(peer, RELAY_PORT + 1);
-            #[cfg(feature = "tailnet")]
-            let stream = crate::tailnet::connect_direct(target, CONNECT_TIMEOUT).await?;
-            #[cfg(not(feature = "tailnet"))]
-            let stream = connect_tcp_local(target, None, CONNECT_TIMEOUT).await?;
+            let stream = connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT).await?;
             return Ok((
                 (stream, true, None, None, "TCP"),
                 (0, "".to_owned()),
@@ -2828,6 +2848,8 @@ struct ConnToken {
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
+    #[cfg(feature = "tailnet")]
+    pub(crate) engine: crate::taildesk::TaildeskEngine,
     id: String,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
@@ -2912,7 +2934,9 @@ impl LoginConfigHandler {
         shared_password: Option<String>,
         conn_token: Option<String>,
     ) {
+        #[cfg(not(feature = "tailnet"))]
         let mut id = id;
+        #[cfg(not(feature = "tailnet"))]
         if id.contains("@") {
             let mut v = id.split("@");
             let raw_id: &str = v.next().unwrap_or_default();
@@ -2959,7 +2983,9 @@ impl LoginConfigHandler {
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
             .flatten();
         let mut sid = 0;
-        if let Some(token) = conn_token {
+        if let Some(token) = conn_token.filter(|t| {
+            crate::taildesk::TaildeskEngine::allows_cloud() || t.password_source == PasswordSource::Undefined
+        }) {
             sid = token.session_id;
             self.password = token.password; // use as last password
             self.password_source = token.password_source;
@@ -2974,18 +3000,28 @@ impl LoginConfigHandler {
         self.session_id = sid;
         self.supported_encoding = Default::default();
         self.clear_restarting_remote_device();
-        // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
-        // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
-        // config — persisting the others would make a local setup a permanent peer property.
-        self.peer_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
-        self.force_relay = self.policy_relay || use_ws();
-        if let Some((real_id, server, key)) = &self.other_server {
-            let other_server_key = self.get_option("other-server-key");
-            if !other_server_key.is_empty() && key.is_empty() {
-                self.other_server = Some((real_id.to_owned(), server.to_owned(), other_server_key));
+        #[cfg(feature = "tailnet")]
+        {
+            self.other_server = None;
+            self.peer_relay = false;
+            self.policy_relay = false;
+            self.force_relay = false;
+        }
+        #[cfg(not(feature = "tailnet"))]
+        {
+            // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
+            // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
+            // config — persisting the others would make a local setup a permanent peer property.
+            self.peer_relay =
+                config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
+                    || force_relay;
+            self.policy_relay = self.peer_relay || Config::is_proxy();
+            self.force_relay = self.policy_relay || use_ws();
+            if let Some((real_id, server, key)) = &self.other_server {
+                let other_server_key = self.get_option("other-server-key");
+                if !other_server_key.is_empty() && key.is_empty() {
+                    self.other_server = Some((real_id.to_owned(), server.to_owned(), other_server_key));
+                }
             }
         }
 
@@ -2999,7 +3035,8 @@ impl LoginConfigHandler {
         self.switch_uuid = switch_uuid;
         self.adapter_luid = adapter_luid;
         self.selected_windows_session_id = None;
-        self.shared_password = shared_password;
+        self.shared_password =
+            shared_password.filter(|_| crate::taildesk::TaildeskEngine::allows_cloud());
         self.record_state = false;
         self.record_permission = true;
 
@@ -3062,6 +3099,9 @@ impl LoginConfigHandler {
     /// * `k` - key of option
     /// * `v` - value of option
     pub fn set_option(&mut self, k: String, v: String) {
+        if crate::common::hides_cloud_option(&k) {
+            return;
+        }
         let mut config = self.load_config();
         if v == self.get_option(&k) {
             return;
@@ -3425,6 +3465,10 @@ impl LoginConfigHandler {
             msg.disable_clipboard = BoolOption::Yes.into();
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
+        #[cfg(feature = "tailnet")]
+        if self.conn_type == ConnType::DEFAULT_CONN {
+            crate::taildesk::TaildeskEngine::configure(self, &mut msg);
+        }
         Some(msg)
     }
 
@@ -3603,6 +3647,9 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        if crate::common::hides_cloud_option(k) {
+            return String::new();
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -3705,7 +3752,7 @@ impl LoginConfigHandler {
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
         }
-        #[cfg(feature = "flutter")]
+        #[cfg(all(feature = "flutter", not(feature = "tailnet")))]
         {
             // sync connected password to personal ab automatically if it is not shared password
             if !config.password.is_empty()
@@ -3773,44 +3820,53 @@ impl LoginConfigHandler {
         password: Vec<u8>,
     ) -> Message {
         let my_id = Config::get_id();
+        // The protocol still uses a local identity for trust and reconnect. TailDesk
+        // does not use it for routing or fetch the RustDesk account profile.
+        #[cfg(feature = "tailnet")]
+        let (pure_id, avatar, display_name) = (self.id.clone(), String::new(), crate::username());
+        #[cfg(not(feature = "tailnet"))]
         let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
             let server = Config::get_rendezvous_server();
             (format!("{my_id}@{server}"), id.clone())
         } else {
             (my_id, self.id.clone())
         };
-        let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
-        if avatar.is_empty() {
-            avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-                "user_info",
-            ))
-            .ok()
-            .and_then(|x| {
-                x.get("avatar")
-                    .and_then(|x| x.as_str())
-                    .map(|x| x.trim().to_owned())
-            })
-            .unwrap_or_default();
-        }
-        avatar = resolve_avatar_url(avatar);
-        let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
-        if display_name.is_empty() {
-            display_name =
-                serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
-                    .map(|x| {
-                        x.get("display_name")
-                            .and_then(|x| x.as_str())
-                            .map(|x| x.trim())
-                            .filter(|x| !x.is_empty())
-                            .or_else(|| x.get("name").and_then(|x| x.as_str()))
-                            .map(|x| x.to_owned())
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-        }
-        if display_name.is_empty() {
-            display_name = crate::username();
-        }
+        #[cfg(not(feature = "tailnet"))]
+        let (avatar, display_name) = {
+            let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
+            if avatar.is_empty() {
+                avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
+                    "user_info",
+                ))
+                .ok()
+                .and_then(|x| {
+                    x.get("avatar")
+                        .and_then(|x| x.as_str())
+                        .map(|x| x.trim().to_owned())
+                })
+                .unwrap_or_default();
+            }
+            avatar = resolve_avatar_url(avatar);
+            let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
+            if display_name.is_empty() {
+                display_name =
+                    serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
+                        .map(|x| {
+                            x.get("display_name")
+                                .and_then(|x| x.as_str())
+                                .map(|x| x.trim())
+                                .filter(|x| !x.is_empty())
+                                .or_else(|| x.get("name").and_then(|x| x.as_str()))
+                                .map(|x| x.to_owned())
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+            }
+            if display_name.is_empty() {
+                display_name = crate::username();
+            }
+            (avatar, display_name)
+        };
         let display_name = display_name
             .split_whitespace()
             .map(|word| {
@@ -3894,10 +3950,16 @@ impl LoginConfigHandler {
             &self.mark_unsupported,
         );
         let mut misc = Misc::new();
-        misc.set_option(OptionMessage {
+        #[allow(unused_mut)]
+        let mut option = OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),
             ..Default::default()
-        });
+        };
+        #[cfg(feature = "tailnet")]
+        if self.conn_type == ConnType::DEFAULT_CONN {
+            crate::taildesk::TaildeskEngine::configure(self, &mut option);
+        }
+        misc.set_option(option);
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         msg_out
@@ -3963,7 +4025,7 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoQueue,
-    VideoFrame(Box<VideoFrame>),
+    VideoFrame(Box<(VideoFrame, std::time::Instant)>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -3981,13 +4043,14 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<(VideoFrame, std::time::Instant)>>>,
+    #[cfg(feature = "tailnet")] engine: crate::taildesk::TaildeskEngine,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
-    F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
+    F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool, Option<u64>) -> bool + Send,
     T: InvokeUiSession,
 {
     let mut video_callback = video_callback;
@@ -4006,7 +4069,7 @@ pub fn start_video_thread<F, T>(
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
+                        let (vf, _received) = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
                                 *vf
@@ -4043,14 +4106,42 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            #[cfg(feature = "tailnet")]
+                            let host = vf.taildesk_timing.as_ref().cloned();
+                            #[cfg(feature = "tailnet")]
+                            let decode_start = std::time::Instant::now();
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
-                                    video_callback(
+                                    #[cfg(feature = "tailnet")]
+                                    let decoded = std::time::Instant::now();
+                                    #[cfg(feature = "tailnet")]
+                                    let frame_id = host.as_ref().map(|h| h.frame_id).filter(|&id| id != 0);
+                                    #[cfg(not(feature = "tailnet"))]
+                                    let frame_id = None;
+                                    let _submitted = video_callback(
                                         display,
                                         &mut handler.rgb,
                                         handler.texture.texture,
                                         pixelbuffer,
+                                        frame_id,
                                     );
+
+                                    #[cfg(feature = "tailnet")]
+                                    if _submitted {
+                                        let render = decoded.elapsed();
+                                        let (decoder, accelerated) = handler.decoder.taildesk_decoder();
+                                        let measurement = crate::taildesk::Sample {
+                                            display: Some(display),
+                                            host,
+                                            queued: decode_start.duration_since(_received),
+                                            decode: decoded.duration_since(decode_start),
+                                            render,
+                                            decoder,
+                                            accelerated,
+                                            calibrated_network: None,
+                                        };
+                                        engine.record(measurement);
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4715,6 +4806,7 @@ pub async fn handle_hash(
         }
     }
     // personal ab password
+    #[cfg(not(feature = "tailnet"))]
     if password.is_empty() {
         try_get_password_from_personal_ab(lc.clone(), &mut password);
     }
@@ -4774,6 +4866,7 @@ pub async fn handle_hash(
 }
 
 #[inline]
+#[cfg(not(feature = "tailnet"))]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
     let access_token = LocalConfig::get_option("access_token");
     let ab = config::Ab::load();
@@ -5240,7 +5333,7 @@ pub async fn hc_connection(
     rendezvous_server: String,
     token: &str,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
-    if feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
+    if !crate::taildesk::TaildeskEngine::allows_cloud() || feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
         return None;
     }
     let (tx, rx) = unbounded_channel::<()>();
@@ -5319,6 +5412,9 @@ pub mod peer_online {
     };
 
     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
+        if !crate::taildesk::TaildeskEngine::allows_cloud() {
+            return;
+        }
         let test = false;
         if test {
             sleep(1.5).await;

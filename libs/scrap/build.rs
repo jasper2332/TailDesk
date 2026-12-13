@@ -260,6 +260,21 @@ fn main() {
     } else if cfg!(target_os = "macos") {
         // Quartz is second because macOS is the (annoying) exception.
         println!("cargo:rustc-cfg=quartz");
+        #[cfg(all(target_os = "macos", feature = "screencapturekit", feature = "tailnet"))]
+        {
+            let file = "src/quartz/screen_capture.m";
+            println!("cargo:rerun-if-changed={file}");
+            cc::Build::new()
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .flag("-fno-modules")
+                .file(file)
+                .compile("taildesk_sck");
+            println!("cargo:rustc-link-lib=objc");
+            for framework in ["Foundation", "CoreMedia", "CoreVideo", "ScreenCaptureKit"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
+        }
     } else if cfg!(unix) {
         // On UNIX we pray that X11 (with XCB) is available.
         println!("cargo:rustc-cfg=x11");

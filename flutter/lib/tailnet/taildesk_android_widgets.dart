@@ -377,7 +377,7 @@ class _TaildeskAndroidConnectFormState
             enableSuggestions: false,
             decoration: InputDecoration(
               labelText: '电脑的 100.x 地址或设备名',
-              hintText: '100.80.1.2 或 ly-1',
+              hintText: '100.80.1.2、100.80.1.2:21118 或 ly-1',
               errorText: _error,
               errorMaxLines: 3,
               border: const OutlineInputBorder(),

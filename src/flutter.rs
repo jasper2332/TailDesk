@@ -274,6 +274,7 @@ impl Default for FlutterHandler {
 
 #[derive(Default, Clone)]
 struct RgbaData {
+    frame_id: Option<u64>,
     // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
@@ -305,6 +306,7 @@ struct DisplaySessionInfo {
     #[cfg(feature = "vram")]
     gpu_output_ptr: usize,
     notify_render_type: Option<RenderType>,
+    frame_id: Option<u64>,
 }
 
 // Video Texture Renderer in Flutter
@@ -388,6 +390,7 @@ impl VideoRenderer {
                     #[cfg(feature = "vram")]
                     gpu_output_ptr: usize::default(),
                     notify_render_type: None,
+                    frame_id: None,
                 },
             );
         }
@@ -429,6 +432,7 @@ impl VideoRenderer {
                             #[cfg(feature = "vram")]
                             gpu_output_ptr: usize::default(),
                             notify_render_type: None,
+                            frame_id: None,
                         },
                     );
                 }
@@ -469,6 +473,7 @@ impl VideoRenderer {
                             size: (0, 0),
                             gpu_output_ptr: ptr,
                             notify_render_type: None,
+                            frame_id: None,
                         },
                     );
                 }
@@ -477,7 +482,7 @@ impl VideoRenderer {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
+    pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb, frame_id: Option<u64>) -> Option<bool> {
         let mut write_lock = self.map_display_sessions.write().unwrap();
         let opt_info = if !self.is_support_multi_ui_session {
             write_lock.values_mut().next()
@@ -485,10 +490,10 @@ impl VideoRenderer {
             write_lock.get_mut(&display)
         };
         let Some(info) = opt_info else {
-            return false;
+            return None;
         };
         if info.texture_rgba_ptr == usize::default() {
-            return false;
+            return None;
         }
 
         if info.size.0 != rgba.w || info.size.1 != rgba.h {
@@ -502,7 +507,7 @@ impl VideoRenderer {
             // Peer info's handling is async and may be late than video frame's handling
             // Allow peer info not set, but not allow wrong width/height for correct local cursor position
             if info.size != (0, 0) {
-                return false;
+                return None;
             }
         }
         if let Some(func) = &self.on_rgba_func {
@@ -516,17 +521,20 @@ impl VideoRenderer {
                     rgba.align() as _,
                 )
             };
+        } else {
+            return None;
         }
+        info.frame_id = frame_id;
         if info.notify_render_type != Some(RenderType::PixelBuffer) {
             info.notify_render_type = Some(RenderType::PixelBuffer);
-            true
+            Some(true)
         } else {
-            false
+            Some(false)
         }
     }
 
     #[cfg(feature = "vram")]
-    pub fn on_texture(&self, display: usize, texture: *mut c_void) -> bool {
+    pub fn on_texture(&self, display: usize, texture: *mut c_void, frame_id: Option<u64>) -> Option<bool> {
         let mut write_lock = self.map_display_sessions.write().unwrap();
         let opt_info = if !self.is_support_multi_ui_session {
             write_lock.values_mut().next()
@@ -534,19 +542,22 @@ impl VideoRenderer {
             write_lock.get_mut(&display)
         };
         let Some(info) = opt_info else {
-            return false;
+            return None;
         };
         if info.gpu_output_ptr == usize::default() {
-            return false;
+            return None;
         }
         if let Some(func) = &self.on_texture_func {
             unsafe { func(info.gpu_output_ptr as _, texture) };
+        } else {
+            return None;
         }
+        info.frame_id = frame_id;
         if info.notify_render_type != Some(RenderType::Texture) {
             info.notify_render_type = Some(RenderType::Texture);
-            true
+            Some(true)
         } else {
-            false
+            Some(false)
         }
     }
 
@@ -719,6 +730,8 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event(
             "update_quality_status",
             &[
+                #[cfg(feature = "tailnet")]
+                ("taildesk", status.taildesk.as_deref().unwrap_or_default()),
                 ("speed", &status.speed.map_or(NULL, |it| it)),
                 (
                     "fps",
@@ -868,33 +881,40 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
-        self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
-        if !use_texture_render {
-            self.on_rgba_soft_render(display, rgba);
+    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb, frame_id: Option<u64>) -> bool {
+        let use_texture = self.use_texture_render.load(Ordering::Relaxed);
+        let submitted = self.on_rgba_flutter_texture_render(use_texture, display, rgba, frame_id);
+        if use_texture {
+            submitted
+        } else {
+            self.on_rgba_soft_render(display, rgba, frame_id) || submitted
         }
     }
 
     #[inline]
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        self.on_rgba_soft_render(display, rgba);
+    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb, frame_id: Option<u64>) -> bool {
+        self.on_rgba_soft_render(display, rgba, frame_id)
     }
 
     #[inline]
     #[cfg(feature = "vram")]
-    fn on_texture(&self, display: usize, texture: *mut c_void) {
+    fn on_texture(&self, display: usize, texture: *mut c_void, frame_id: Option<u64>) -> bool {
         if !self.use_texture_render.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
-        for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if session.renderer.on_texture(display, texture) {
-                if let Some(stream) = &session.event_stream {
-                    stream.add(EventToUI::Texture(display, true));
+        let mut submitted = false;
+        for session in self.session_handlers.read().unwrap().values() {
+            if let Some(notify) = session.renderer.on_texture(display, texture, frame_id) {
+                submitted = true;
+                if notify {
+                    if let Some(stream) = &session.event_stream {
+                        stream.add(EventToUI::Texture(display, true));
+                    }
                 }
             }
         }
+        submitted
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {
@@ -1206,25 +1226,37 @@ impl InvokeUiSession for FlutterHandler {
 }
 
 impl FlutterHandler {
+    #[cfg(feature = "tailnet")]
+    pub(crate) fn submitted_frame(&self, sid: &SessionID, display: usize) -> Option<u64> {
+        let handlers = self.session_handlers.read().unwrap();
+        let handler = handlers.get(sid)?;
+        if handlers.len() > 1 && !handler.displays.contains(&display) {
+            return None;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.use_texture_render.load(Ordering::Relaxed) || handler.displays.len() > 1 {
+            let sessions = handler.renderer.map_display_sessions.read().unwrap();
+            let info = sessions.get(&display)?;
+            info.notify_render_type?;
+            return info.frame_id;
+        }
+        drop(handlers);
+        let frames = self.display_rgbas.read().unwrap();
+        frames.get(&display).filter(|data| data.valid)?.frame_id
+    }
+
     #[inline]
-    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+    fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb, frame_id: Option<u64>) -> bool {
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
+        let rgba_data = rgba_write_lock.entry(display).or_default();
+        if rgba_data.valid {
+            return false;
         }
+        std::mem::swap(&mut rgba.raw, &mut rgba_data.data);
+        rgba_data.frame_id = frame_id;
+        rgba_data.valid = true;
         drop(rgba_write_lock);
 
         let mut is_sent = false;
@@ -1257,6 +1289,7 @@ impl FlutterHandler {
                 rgba_data.valid = false;
             }
         }
+        is_sent
     }
 
     #[inline]
@@ -1266,17 +1299,43 @@ impl FlutterHandler {
         use_texture_render: bool,
         display: usize,
         rgba: &mut scrap::ImageRgb,
-    ) {
-        for (_, session) in self.session_handlers.read().unwrap().iter() {
+        frame_id: Option<u64>,
+    ) -> bool {
+        let mut submitted = false;
+        for session in self.session_handlers.read().unwrap().values() {
             if use_texture_render || session.displays.len() > 1 {
-                if session.renderer.on_rgba(display, rgba) {
-                    if let Some(stream) = &session.event_stream {
-                        stream.add(EventToUI::Texture(display, false));
+                if let Some(notify) = session.renderer.on_rgba(display, rgba, frame_id) {
+                    submitted = true;
+                    if notify {
+                        if let Some(stream) = &session.event_stream {
+                            stream.add(EventToUI::Texture(display, false));
+                        }
                     }
                 }
             }
         }
+        submitted
     }
+}
+
+#[cfg(all(test, feature = "tailnet"))]
+#[test]
+fn taildesk_busy_rgba_slot_keeps_the_frame_id_until_consumed() {
+    let handler = FlutterHandler::default();
+    handler.use_texture_render.store(false, Ordering::Relaxed);
+    let sid = SessionID::default();
+    handler.session_handlers.write().unwrap().insert(sid, Default::default());
+    handler.display_rgbas.write().unwrap().insert(0, RgbaData {
+        frame_id: Some(9), valid: true, data: vec![0; 4],
+    });
+    let mut next = scrap::ImageRgb::new(scrap::ImageFormat::ARGB, 1);
+    assert!(!handler.on_rgba_soft_render(0, &mut next, Some(10)));
+    assert_eq!(handler.submitted_frame(&sid, 0), Some(9));
+    handler.next_rgba(0);
+    assert_eq!(handler.submitted_frame(&sid, 0), None);
+    // There is no event sink in this test. A failed delivery cannot get a receipt.
+    assert!(!handler.on_rgba_soft_render(0, &mut next, Some(11)));
+    assert_eq!(handler.submitted_frame(&sid, 0), None);
 }
 
 // This function is only used for the default connection session.
@@ -1286,6 +1345,8 @@ pub fn session_add_existed(
     displays: Vec<i32>,
     is_view_camera: bool,
 ) -> ResultType<()> {
+    #[cfg(feature = "tailnet")]
+    crate::taildesk::TaildeskEngine::validate_peer(&peer_id)?;
     let conn_type = if is_view_camera {
         ConnType::VIEW_CAMERA
     } else {
@@ -1333,6 +1394,13 @@ pub fn session_add(
         ConnType::DEFAULT_CONN
     };
 
+    #[cfg(feature = "tailnet")]
+    {
+        crate::taildesk::TaildeskEngine::validate_peer(id)?;
+        if is_shared_password {
+            bail!("Shared address book credentials are unavailable in TailDesk");
+        }
+    }
     // to-do: check the same id session.
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         if session.lc.read().unwrap().conn_type != conn_type {
@@ -2377,7 +2445,9 @@ pub(super) mod async_tasks {
 
     #[inline]
     pub fn start_flutter_async_runner() {
-        std::thread::spawn(start_flutter_async_runner_);
+        if crate::taildesk::TaildeskEngine::allows_cloud() {
+            std::thread::spawn(start_flutter_async_runner_);
+        }
     }
 
     #[allow(dead_code)]

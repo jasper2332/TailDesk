@@ -20,10 +20,11 @@ pub(crate) use ipc_drm::DrmConn;
 pub(crate) use ipc_drm::connect_drm;
 
 use crate::{
-    common::{is_server, CheckTestNatType},
+    common::{hides_cloud_option, is_server, CheckTestNatType},
     privacy_mode,
     privacy_mode::PrivacyModeState,
     rendezvous_mediator::RendezvousMediator,
+    taildesk::TaildeskEngine,
     trusted_devices::authority,
     ui_interface::{get_local_option, set_local_option},
 };
@@ -785,6 +786,28 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
     }
 }
 
+fn strip_cloud_options(options: &mut HashMap<String, String>) {
+    if !TaildeskEngine::allows_cloud() {
+        options.retain(|key, _| !hides_cloud_option(key));
+    }
+}
+
+// Restore from this process's raw options, never from the sender. Authentication
+// fields and the separate trusted-device stores follow their usual sync path.
+fn restore_local_cloud_options(options: &mut HashMap<String, String>) {
+    if !TaildeskEngine::allows_cloud() {
+        restore_cloud_options(options, Config2::get().options);
+    }
+}
+
+fn restore_cloud_options(
+    options: &mut HashMap<String, String>,
+    stored: HashMap<String, String>,
+) {
+    strip_cloud_options(options);
+    options.extend(stored.into_iter().filter(|(key, _)| hides_cloud_option(key)));
+}
+
 pub struct CheckIfRestart {
     stop_service: String,
     rendezvous_servers: Vec<String>,
@@ -800,7 +823,11 @@ impl CheckIfRestart {
     pub fn new() -> CheckIfRestart {
         CheckIfRestart {
             stop_service: Config::get_option("stop-service"),
-            rendezvous_servers: Config::get_rendezvous_servers(),
+            rendezvous_servers: if TaildeskEngine::allows_cloud() {
+                Config::get_rendezvous_servers()
+            } else {
+                Vec::new()
+            },
             audio_input: Config::get_option("audio-input"),
             voice_call_input: Config::get_option("voice-call-input"),
             ws: Config::get_option(OPTION_ALLOW_WEBSOCKET),
@@ -819,16 +846,17 @@ impl Drop for CheckIfRestart {
         // and restarting mediator is safe even https proxy is not used.
         let allow_insecure_tls_fallback_changed = self.allow_insecure_tls_fallback
             != Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
-        if allow_insecure_tls_fallback_changed
-            || self.stop_service != Config::get_option("stop-service")
-            || self.rendezvous_servers != Config::get_rendezvous_servers()
-            || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
-            || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
-            || self.api_server != Config::get_option("api-server")
+        if allow_insecure_tls_fallback_changed {
+            hbb_common::tls::reset_tls_cache();
+        }
+        if TaildeskEngine::allows_cloud()
+            && (allow_insecure_tls_fallback_changed
+                || self.stop_service != Config::get_option("stop-service")
+                || self.rendezvous_servers != Config::get_rendezvous_servers()
+                || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
+                || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
+                || self.api_server != Config::get_option("api-server"))
         {
-            if allow_insecure_tls_fallback_changed {
-                hbb_common::tls::reset_tls_cache();
-            }
             RendezvousMediator::restart();
         }
         if self.audio_input != Config::get_option("audio-input") {
@@ -976,13 +1004,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                     });
                 } else if name == "salt" {
                     value = Some(Config::get_salt());
-                } else if name == "rendezvous_server" {
+                } else if TaildeskEngine::allows_cloud() && name == "rendezvous_server" {
                     value = Some(format!(
                         "{},{}",
                         Config::get_rendezvous_server(),
                         Config::get_rendezvous_servers().join(",")
                     ));
-                } else if name == "rendezvous_servers" {
+                } else if TaildeskEngine::allows_cloud() && name == "rendezvous_servers" {
                     value = Some(Config::get_rendezvous_servers().join(","));
                 } else if name == "fingerprint" {
                     value = if Config::get_key_confirmed() {
@@ -1010,7 +1038,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                 let mut updated = true;
                 if name == "id" {
                     // An empty id would wipe the local id and unconfirm the key (cf. #15626).
-                    if value.is_empty() {
+                    if !TaildeskEngine::allows_cloud() {
+                        updated = false;
+                    } else if value.is_empty() {
                         log::warn!("Ignoring empty id write over IPC");
                         updated = false;
                     } else {
@@ -1073,10 +1103,12 @@ async fn handle(data: Data, stream: &mut Connection) {
         },
         Data::Options(value) => match value {
             None => {
-                let v = Config::get_options();
+                let mut v = Config::get_options();
+                strip_cloud_options(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
-            Some(value) => {
+            Some(mut value) => {
+                restore_local_cloud_options(&mut value);
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
                 if let Some(v) = value.get("privacy-mode-impl-key") {
@@ -1158,8 +1190,10 @@ async fn handle(data: Data, stream: &mut Connection) {
             crate::test_rendezvous_server();
         }
         Data::Deployed => {
-            crate::rendezvous_mediator::NEEDS_DEPLOY.store(false, Ordering::SeqCst);
-            crate::rendezvous_mediator::RendezvousMediator::restart();
+            if TaildeskEngine::allows_cloud() {
+                crate::rendezvous_mediator::NEEDS_DEPLOY.store(false, Ordering::SeqCst);
+                RendezvousMediator::restart();
+            }
         }
         #[cfg(feature = "flutter")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1699,7 +1733,12 @@ where
             Some(res) => {
                 let bytes = res?;
                 if let Ok(s) = std::str::from_utf8(&bytes) {
-                    if let Ok(data) = serde_json::from_str::<Data>(s) {
+                    if let Ok(mut data) = serde_json::from_str::<Data>(s) {
+                        // Full sync is bidirectional (user <-> installed service).
+                        // Apply this at receipt before any platform persists Config2.
+                        if let Data::SyncConfig(Some(configs)) = &mut data {
+                            restore_local_cloud_options(&mut configs.1.options);
+                        }
                         return Ok(Some(data));
                     }
                 }
@@ -1976,6 +2015,9 @@ pub fn get_id() -> String {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
+    if !TaildeskEngine::allows_cloud() {
+        return (String::new(), Vec::new());
+    }
     if let Ok(Some(v)) = get_config_async("rendezvous_server", ms_timeout).await {
         let mut urls = v.split(",");
         let a = urls.next().unwrap_or_default().to_owned();
@@ -1992,7 +2034,8 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
 async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Options(None)).await?;
-    if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
+    if let Some(Data::Options(Some(mut value))) = c.next_timeout(ms_timeout).await? {
+        restore_local_cloud_options(&mut value);
         Config::set_options(value.clone());
         Ok(value)
     } else {
@@ -2001,7 +2044,9 @@ async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
 }
 
 pub async fn get_options_async() -> HashMap<String, String> {
-    get_options_(1000).await.unwrap_or(Config::get_options())
+    let mut options = get_options_(1000).await.unwrap_or_else(|_| Config::get_options());
+    strip_cloud_options(&mut options);
+    options
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2018,6 +2063,9 @@ pub async fn get_option_async(key: &str) -> String {
 }
 
 pub fn set_option(key: &str, value: &str) {
+    if hides_cloud_option(key) {
+        return;
+    }
     let mut options = get_options();
     if value.is_empty() {
         options.remove(key);
@@ -2028,7 +2076,8 @@ pub fn set_option(key: &str, value: &str) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
+pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
+    strip_cloud_options(&mut value);
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
     let connection = connect(1000, "").await;
@@ -2050,6 +2099,7 @@ pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
             _ => {}
         }
     }
+    restore_local_cloud_options(&mut value);
     Config::set_options(value);
     Ok(())
 }
@@ -2073,6 +2123,9 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 }
 
 pub async fn get_rendezvous_servers(ms_timeout: u64) -> Vec<String> {
+    if !TaildeskEngine::allows_cloud() {
+        return Vec::new();
+    }
     if let Ok(Some(v)) = get_config_async("rendezvous_servers", ms_timeout).await {
         return v.split(',').map(|x| x.to_owned()).collect();
     }
@@ -2143,6 +2196,9 @@ pub fn get_proxy_status() -> bool {
 }
 #[tokio::main(flavor = "current_thread")]
 pub async fn test_rendezvous_server() -> ResultType<()> {
+    if !TaildeskEngine::allows_cloud() {
+        return Ok(());
+    }
     let mut c = connect(1000, "").await?;
     c.send(&Data::TestRendezvousServer).await?;
     Ok(())
@@ -2150,6 +2206,7 @@ pub async fn test_rendezvous_server() -> ResultType<()> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn notify_deployed() -> ResultType<()> {
+    crate::hbbs_http::require_cloud()?;
     let mut c = connect(1000, "").await?;
     c.send(&Data::Deployed).await?;
     Ok(())
@@ -2402,6 +2459,33 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_sync_retains_each_process_cloud_options() {
+        use std::collections::HashMap;
+        let stored = HashMap::from([
+            ("key".to_owned(), "local".to_owned()),
+            ("api-server".into(), "local".into()),
+            ("2fa".into(), "previous".into()),
+        ]);
+        let mut received = HashMap::from([
+            ("key".to_owned(), "remote".to_owned()),
+            ("relay-server".into(), "remote".into()),
+            ("2fa".into(), "updated".into()),
+            ("enable-trusted-devices".into(), "N".into()),
+        ]);
+        super::restore_cloud_options(&mut received, stored);
+        assert_eq!(received["key"], "local");
+        assert_eq!(received["api-server"], "local");
+        assert!(!received.contains_key("relay-server"));
+        assert_eq!(received["2fa"], "updated");
+        assert_eq!(received["enable-trusted-devices"], "N");
+        super::strip_cloud_options(&mut received);
+        assert!(!received.contains_key("key"));
+        assert!(!received.contains_key("api-server"));
+        assert_eq!(received.len(), 2);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

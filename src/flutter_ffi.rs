@@ -12,6 +12,7 @@ use crate::{
         self, session_add, session_add_existed, session_start_, sessions, try_sync_peer_option,
     },
     input::*,
+    taildesk::TaildeskEngine,
     ui_interface::{self, *},
 };
 use flutter_rust_bridge::{StreamSink, SyncReturn};
@@ -75,8 +76,13 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         init_from_env(Env::default().filter_or(DEFAULT_FILTER_ENV, "debug"));
         crate::common::test_nat_type();
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(windows, feature = "tailnet", feature = "vram")
+    ))]
     {
+        // Flutter may load its own library after the native runner initialized.
         let _ = crate::common::global_init();
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -182,6 +188,9 @@ pub fn session_add_sync(
     }
 
     if let Err(e) = add_res {
+        if !TaildeskEngine::allows_cloud() {
+            return SyncReturn(e.to_string());
+        }
         SyncReturn(format!("Failed to add session with id {}, {}", &id, e))
     } else {
         SyncReturn("".to_owned())
@@ -992,6 +1001,9 @@ pub fn main_get_sound_inputs() -> Vec<String> {
 }
 
 pub fn main_get_login_device_info() -> SyncReturn<String> {
+    if !TaildeskEngine::allows_cloud() {
+        return SyncReturn("{}".to_owned());
+    }
     SyncReturn(get_login_device_info_json())
 }
 
@@ -1161,11 +1173,11 @@ pub fn main_get_version() -> String {
 }
 
 pub fn main_get_fav() -> Vec<String> {
-    get_fav()
+    get_fav().into_iter().filter(|id| TaildeskEngine::visible_peer(id)).collect()
 }
 
 pub fn main_store_fav(favs: Vec<String>) {
-    store_fav(favs)
+    store_fav(favs.into_iter().filter(|id| TaildeskEngine::visible_peer(id)).collect())
 }
 
 pub fn main_get_peer_sync(id: String) -> SyncReturn<String> {
@@ -1202,6 +1214,9 @@ pub fn main_is_using_public_server() -> bool {
 }
 
 pub fn main_discover() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     discover();
 }
 
@@ -1277,6 +1292,14 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(keys::OPTION_TEXTURE_RENDER);
     let is_d3d_render_key = key.eq(keys::OPTION_ALLOW_D3D_RENDER);
+    // The allow-* checkbox sends an empty string for off. Preserve the
+    // explicit choice even when D3D rendering is enabled by default.
+    #[cfg(all(windows, feature = "tailnet", feature = "vram"))]
+    let value = if is_d3d_render_key && value.is_empty() {
+        "N".to_owned()
+    } else {
+        value
+    };
     set_local_option(key, value.clone());
     let is_render_target =
         |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
@@ -1412,10 +1435,16 @@ pub fn main_clip_cursor(
 }
 
 pub fn main_get_my_id() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     get_id()
 }
 
 pub fn main_get_uuid() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     get_uuid()
 }
 
@@ -1456,6 +1485,7 @@ pub fn main_get_new_stored_peers() -> String {
         .lock()
         .unwrap()
         .drain()
+        .filter(|id| TaildeskEngine::visible_peer(id))
         .collect();
     serde_json::to_string(&peers).unwrap_or_default()
 }
@@ -1465,11 +1495,11 @@ pub fn main_forget_password(id: String) {
 }
 
 pub fn main_peer_has_password(id: String) -> bool {
-    peer_has_password(id)
+    TaildeskEngine::visible_peer(&id) && peer_has_password(id)
 }
 
 pub fn main_peer_exists(id: String) -> bool {
-    peer_exists(&id)
+    TaildeskEngine::visible_peer(&id) && peer_exists(&id)
 }
 
 // `Config::path` resolves through `APP_DIR` only on mobile, where loading peers before it is set
@@ -1515,7 +1545,8 @@ pub fn main_load_recent_peers() {
     };
 
     if peer_config_path_ready() {
-        let vec_id_modified_time_path = PeerConfig::get_vec_id_modified_time_path(&None);
+        let mut vec_id_modified_time_path = PeerConfig::get_vec_id_modified_time_path(&None);
+        vec_id_modified_time_path.retain(|(id, _, _)| TaildeskEngine::visible_peer(id));
         if vec_id_modified_time_path.is_empty() {
             push_to_flutter("".to_owned(), None);
             return;
@@ -1556,6 +1587,9 @@ pub fn main_load_recent_peers() {
 }
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return "[]".to_owned();
+    }
     let id_filters = serde_json::from_str::<Vec<String>>(&filter).unwrap_or_default();
     let id_filters = if id_filters.is_empty() {
         None
@@ -1581,7 +1615,7 @@ pub fn main_load_fav_peers() {
         );
     };
     if peer_config_path_ready() {
-        let favs = get_fav();
+        let favs = main_get_fav();
         let mut recent = PeerConfig::peers(Some(favs.clone()));
         let mut lan = config::LanPeers::load()
             .peers
@@ -1603,6 +1637,7 @@ pub fn main_load_fav_peers() {
             })
             .collect();
         recent.append(&mut lan);
+        recent.retain(|(id, _, _)| TaildeskEngine::visible_peer(id));
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
             .map(|(id, _, p)| peer_to_map(id, p))
@@ -1817,10 +1852,14 @@ pub fn get_voice_call_input_device(_is_cm: bool) -> String {
 }
 
 pub fn main_get_last_remote_id() -> String {
-    LocalConfig::get_remote_id()
+    let id = LocalConfig::get_remote_id();
+    if TaildeskEngine::visible_peer(&id) { id } else { String::new() }
 }
 
 pub fn main_get_software_update_url() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     crate::common::check_software_update();
 }
 
@@ -1917,6 +1956,9 @@ pub fn main_start_dbus_server() {
 }
 
 pub fn main_save_ab(json: String) {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     if json.len() > 1024 {
         std::thread::spawn(|| {
             config::Ab::store(json);
@@ -1927,14 +1969,23 @@ pub fn main_save_ab(json: String) {
 }
 
 pub fn main_clear_ab() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     config::Ab::remove();
 }
 
 pub fn main_load_ab() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return serde_json::to_string(&config::Ab::default()).unwrap_or_default();
+    }
     serde_json::to_string(&config::Ab::load()).unwrap_or_default()
 }
 
 pub fn main_save_group(json: String) {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     if json.len() > 1024 {
         std::thread::spawn(|| {
             config::Group::store(json);
@@ -1945,10 +1996,16 @@ pub fn main_save_group(json: String) {
 }
 
 pub fn main_clear_group() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     config::Group::remove();
 }
 
 pub fn main_load_group() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return serde_json::to_string(&config::Group::default()).unwrap_or_default();
+    }
     serde_json::to_string(&config::Group::load()).unwrap_or_default()
 }
 
@@ -2371,7 +2428,9 @@ pub fn session_register_gpu_texture(
 }
 
 pub fn query_onlines(ids: Vec<String>) {
-    let _ = flutter::async_tasks::query_onlines(ids);
+    if TaildeskEngine::allows_cloud() {
+        let _ = flutter::async_tasks::query_onlines(ids);
+    }
 }
 
 pub fn version_to_number(v: String) -> SyncReturn<i64> {
@@ -2441,6 +2500,9 @@ pub fn main_get_new_version() -> SyncReturn<String> {
 }
 
 pub fn main_update_me() -> SyncReturn<bool> {
+    if !TaildeskEngine::allows_cloud() {
+        return SyncReturn(false);
+    }
     update_me("".to_owned());
     SyncReturn(true)
 }
@@ -2478,12 +2540,18 @@ pub fn install_install_options() -> SyncReturn<String> {
 }
 
 pub fn main_account_auth(op: String, remember_me: bool) {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     let id = get_id();
     let uuid = get_uuid();
     account_auth(op, id, uuid, remember_me);
 }
 
 pub fn main_account_auth_cancel() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     account_auth_cancel()
 }
 
@@ -2567,15 +2635,15 @@ pub fn is_disable_settings() -> SyncReturn<bool> {
 }
 
 pub fn is_disable_ab() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_ab())
+    SyncReturn(!TaildeskEngine::allows_cloud() || config::is_disable_ab())
 }
 
 pub fn is_disable_account() -> SyncReturn<bool> {
-    SyncReturn(config::is_disable_account())
+    SyncReturn(!TaildeskEngine::allows_cloud() || config::is_disable_account())
 }
 
 pub fn is_disable_group_panel() -> SyncReturn<bool> {
-    SyncReturn(LocalConfig::get_option("disable-group-panel") == "Y")
+    SyncReturn(!TaildeskEngine::allows_cloud() || LocalConfig::get_option("disable-group-panel") == "Y")
 }
 
 // windows only
@@ -2870,6 +2938,9 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if !TaildeskEngine::allows_cloud() && matches!(_key.as_str(), "download-new-version" | "update-me") {
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
@@ -3029,6 +3100,11 @@ pub fn main_set_common(_key: String, _value: String) {
 
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(feature = "tailnet")]
+        if key.starts_with("taildesk-") {
+            TaildeskEngine::set_common(s.as_ref(), &key, &value);
+            return;
+        }
         if key == "continue-insecure-connection"
         {
             s.continue_insecure_connection(value == "Y");
@@ -3051,6 +3127,12 @@ pub fn session_get_common(
     #[allow(unused_variables)] param: String,
 ) -> Option<String> {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(feature = "tailnet")]
+        if key.starts_with("taildesk-") {
+            return TaildeskEngine::get_common(s.as_ref(), &key, &param, |display| {
+                s.ui_handler.submitted_frame(&session_id, display)
+            });
+        }
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
         } else {
@@ -3098,11 +3180,16 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
-        std::thread::spawn(move || start_server(true));
+        if !cfg!(feature = "taildesk-controller") {
+            std::thread::spawn(move || start_server(true));
+        }
     }
 
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_startService(_env: JNIEnv, _class: JClass) {
+        if cfg!(feature = "taildesk-controller") {
+            return;
+        }
         log::debug!("startService from jvm");
         config::Config::set_option("stop-service".into(), "".into());
         crate::rendezvous_mediator::reset_needs_deploy_notification();

@@ -30,6 +30,15 @@ mod tests;
 
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
 pub const DEFAULT_FPS: i32 = 30;
+// Nominal rate for the hardware rate controller. Capture still follows the
+// negotiated viewer cap and adaptive QoS. The pinned hwcodec applies zero
+// B-frames and low-delay options to both RAM and VRAM codec contexts.
+pub(crate) const ENCODER_FPS: i32 =
+    if cfg!(all(feature = "tailnet", any(windows, target_os = "macos"))) {
+        60
+    } else {
+        DEFAULT_FPS
+    };
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
@@ -80,7 +89,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps: ENCODER_FPS,
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -691,7 +700,7 @@ pub fn check_available_hwcodec() -> String {
         pixfmt: DEFAULT_PIXFMT,
         align: HW_STRIDE_ALIGN as _,
         kbs: 1000,
-        fps: DEFAULT_FPS,
+        fps: ENCODER_FPS,
         gop: DEFAULT_GOP,
         quality: DEFAULT_HW_QUALITY,
         rc: RC_CBR,

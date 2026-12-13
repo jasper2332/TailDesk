@@ -13,6 +13,16 @@ use std::{
 };
 
 const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(feature = "tailnet")]
+const OFFICE_IDLE: Duration = Duration::from_millis(180);
+#[cfg(feature = "tailnet")]
+fn office_quality(spf: Duration, quality: f32) -> Option<f32> {
+    // Keep the usual repeat budget and bitrate under load. On a healthy
+    // high-FPS stream, spend extra bits only on the first idle refinement.
+    (spf <= Duration::from_millis(20) && (BR_BALANCED..BR_BEST).contains(&quality))
+        .then_some((quality * 1.5).min(BR_BEST))
+}
+
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
@@ -85,6 +95,10 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    #[cfg(feature = "tailnet")]
+    pub(super) measurements: super::taildesk::Measurements,
+    #[cfg(feature = "tailnet")]
+    office_deadline: Option<Instant>,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -138,6 +152,10 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            #[cfg(feature = "tailnet")]
+            measurements: super::taildesk::Measurements::new(encoder_config),
+            #[cfg(feature = "tailnet")]
+            office_deadline: None,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
@@ -153,6 +171,13 @@ impl<'a> StaticRefresh<'a> {
             self.has_texture =
                 matches!(_frame, EncodeInput::Texture((texture, 0)) if !texture.is_null());
         }
+    }
+
+    #[cfg(feature = "tailnet")]
+    pub(super) fn on_motion(&mut self, captured: Instant, profile: &str) {
+        // VideoToolbox drain submissions are not new motion. Only an actual
+        // desktop update restarts the quiet period.
+        self.office_deadline = (profile == "smart_office").then_some(captured + OFFICE_IDLE);
     }
 
     pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult) {
@@ -188,6 +213,16 @@ impl<'a> StaticRefresh<'a> {
         encoder: &mut Encoder,
         frame_controller: &mut VideoFrameController,
     ) -> ResultType<()> {
+        #[cfg(feature = "tailnet")]
+        let office_start = match self.office_deadline {
+            Some(deadline) if now < deadline => return Ok(()),
+            Some(_) => true,
+            None => false,
+        };
+        #[cfg(not(feature = "tailnet"))]
+        let office_start = false;
+        #[cfg(feature = "tailnet")]
+        let capture_spf = spf;
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
@@ -209,7 +244,9 @@ impl<'a> StaticRefresh<'a> {
                 let elapsed = self.last_encode.elapsed();
                 #[cfg(test)]
                 let elapsed = self.elapsed_since_encode;
-                let interval = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                let interval = if office_start {
+                    spf
+                } else if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
                 {
                     INITIAL_REPEAT_INTERVAL.max(spf)
@@ -236,6 +273,23 @@ impl<'a> StaticRefresh<'a> {
                 Ok(())
             })?;
 
+            #[cfg(feature = "tailnet")]
+            let result = {
+                self.office_deadline = None;
+                let boosted = office_start
+                    && encoder.support_changing_quality()
+                    && office_quality(capture_spf, quality)
+                        .is_some_and(|q| encoder.set_quality(q).is_ok());
+                let encoded = self
+                    .measurements
+                    .encode(encoder, frame, ms, Default::default());
+                if boosted {
+                    // Restore even if the encoder dropped or rejected the input.
+                    encoder.set_quality(quality)?;
+                }
+                encoded
+            };
+            #[cfg(not(feature = "tailnet"))]
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
@@ -407,6 +461,53 @@ mod tests {
                 &mut VideoFrameController::new(0),
             )
             .unwrap();
+    }
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_office_refines_after_180ms_without_overriding_congested_qos() {
+        let sp = GenericService::new("office-refresh-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::VP9,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        let calls = Rc::new(Cell::new(0));
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(calls.clone())),
+        };
+        let tick = Duration::from_secs(1) / 60;
+        let start = Instant::now();
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_motion(start, "smart_office");
+        refresh.on_encoded(true);
+        for (ms, expected) in [(179, 0), (180, 1), (181, 1), (280, 2)] {
+            refresh.elapsed_since_encode = Duration::from_millis(if ms > 180 { ms - 180 } else { ms });
+            refresh
+                .try_encode(
+                    &[1],
+                    tick,
+                    BR_BALANCED,
+                    start + Duration::from_millis(ms),
+                    ms as _,
+                    &mut encoder,
+                    &mut VideoFrameController::new(0),
+                )
+                .unwrap();
+            assert_eq!(calls.get(), expected);
+        }
+        assert!(office_quality(tick, BR_BALANCED).unwrap() > BR_BALANCED);
+        assert_eq!(office_quality(tick, BR_SPEED), None);
+        assert_eq!(office_quality(tick, BR_BEST), None);
+        assert_eq!(office_quality(Duration::from_millis(40), BR_BALANCED), None);
+        refresh.on_motion(start, "smart_office");
+        refresh.on_motion(start, "smooth");
+        assert!(refresh.office_deadline.is_none());
     }
 
     #[test]

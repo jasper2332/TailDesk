@@ -66,6 +66,13 @@ impl Capturer {
             stream
         };
 
+        // SCK and Quartz both require Screen Recording permission. Quartz
+        // returns a null stream when the fallback cannot be created.
+        #[cfg(all(feature = "tailnet", feature = "screencapturekit"))]
+        if stream.is_null() {
+            unsafe { dispatch_release(queue) };
+            return Err(CGError::CannotComplete);
+        }
         match unsafe { CGDisplayStreamStart(stream) } {
             CGError::Success => Ok(Capturer {
                 stream,
@@ -76,7 +83,14 @@ impl Capturer {
                 display,
                 stopped,
             }),
-            x => Err(x),
+            x => {
+                #[cfg(all(feature = "tailnet", feature = "screencapturekit"))]
+                unsafe {
+                    CFRelease(stream);
+                    dispatch_release(queue);
+                }
+                Err(x)
+            }
         }
     }
 

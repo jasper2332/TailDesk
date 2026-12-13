@@ -21,10 +21,13 @@ lazy_static::lazy_static! {
 }
 
 pub fn is_enable() -> bool {
-    ENABLE.lock().unwrap().clone()
+    crate::taildesk::TaildeskEngine::allows_cloud() && *ENABLE.lock().unwrap()
 }
 
 pub fn run(rx: Receiver<RecordState>) {
+    if !crate::taildesk::TaildeskEngine::allows_cloud() {
+        return;
+    }
     std::thread::spawn(move || {
         let api_server = crate::get_api_server(
             Config::get_option("api-server"),

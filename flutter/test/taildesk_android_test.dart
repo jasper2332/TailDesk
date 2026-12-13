@@ -4,7 +4,11 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_network.dart';
+import 'package:flutter_hbb/tailnet/taildesk_android_remote_controls.dart';
+import 'package:flutter_hbb/tailnet/taildesk_android_settings.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_widgets.dart';
+import 'package:flutter_hbb/tailnet/taildesk_telemetry.dart';
+import 'package:flutter_hbb/tailnet/taildesk_theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -42,7 +46,7 @@ void main() {
       '123456789',
       '192.168.1.2',
       '100.128.0.1',
-      '100.80.1.2:21118',
+      '100.80.1.2:21119',
       '100.080.1.2',
       '100.80.1.1',
     ]) {
@@ -53,6 +57,27 @@ void main() {
 
     expect(connections, 0);
     expect(find.text('这是手机本机地址，请输入电脑的地址。'), findsOneWidget);
+  });
+
+  testWidgets('accepts :21118 port and normalizes to bare tailnet IPv4',
+      (tester) async {
+    String? connected;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TaildeskAndroidConnectForm(
+          localAddress: '100.80.1.1',
+          onConnect: (address) async => connected = address,
+        ),
+      ),
+    ));
+
+    await tester.enterText(find.byType(TextField), ' 100.80.1.2:21118 ');
+    await tester.tap(find.text('连接电脑'));
+    await tester.pumpAndSettle();
+
+    expect(connected, '100.80.1.2');
+    expect(await resolveTaildeskTarget('100.82.7.4:21118'), '100.82.7.4');
+    expect(await resolveTaildeskTarget('100.82.7.4:21119'), isNull);
   });
 
   testWidgets('requires the phone to connect to Tailscale', (tester) async {
@@ -202,5 +227,74 @@ void main() {
         isTaildeskReconnectableError(
             'error', 'Connection Error', 'Wrong Password'),
         isFalse);
+  });
+
+  testWidgets('Android controller settings, control sheet and Mac/Win keybars work cleanly',
+      (tester) async {
+    var released = 0;
+    await tester.pumpWidget(MaterialApp(
+      theme: TaildeskTheme.light(),
+      home: Scaffold(
+        body: TaildeskAndroidSettingsView(
+          data: const TaildeskAndroidSettingsData(),
+          onDefaultQualityChanged: (_) {},
+          onHwCodecChanged: (_) {},
+          onTouchModeChanged: (_) {},
+          onKeepScreenOnChanged: (_) {},
+          onThemeModeChanged: (_) {},
+        ),
+      ),
+    ));
+    expect(find.textContaining('纯主控端'), findsOneWidget);
+
+    await tester.pumpWidget(MaterialApp(
+      theme: TaildeskTheme.dark(),
+      home: Scaffold(
+        body: Column(
+          children: [
+            Expanded(
+              child: TaildeskAndroidControlSheet(
+                profile: TaildeskQualityProfile.smartOffice,
+                touchMode: false,
+                viewStyle: 'shrink',
+                onSelectQuality: (_) {},
+                onTouchModeChanged: (_) {},
+                onViewStyleChanged: (_) {},
+                onSwitchDisplay: (_) {},
+                onFitResolution: () {},
+                onToggleKeyBar: () {},
+                onOpenKeyboard: () {},
+                onToggleDiagnostics: () {},
+                onToggleMute: () {},
+                onReleaseModifiers: () => released++,
+                onDisconnect: () {},
+              ),
+            ),
+            TaildeskAndroidKeyBar(
+              isMacPeer: true,
+              ctrl: false,
+              alt: false,
+              shift: false,
+              command: true,
+              onCtrlChanged: (_) {},
+              onAltChanged: (_) {},
+              onShiftChanged: (_) {},
+              onCommandChanged: (_) {},
+              onSendKey: (_) {},
+              onCopy: () {},
+              onPaste: () {},
+              onUndo: () {},
+              onReleaseAll: () => released++,
+              onClose: () {},
+            ),
+          ],
+        ),
+      ),
+    ));
+    expect(find.text('TailDesk 控制台'), findsOneWidget);
+    expect(find.text('Opt'), findsOneWidget);
+    expect(find.text('Cmd'), findsOneWidget);
+    await tester.tap(find.text('松键'));
+    expect(released, 1);
   });
 }

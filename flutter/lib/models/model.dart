@@ -28,6 +28,7 @@ import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/tailnet/taildesk_session_path.dart';
+import 'package:flutter_hbb/tailnet/taildesk_telemetry.dart';
 import 'package:flutter_hbb/tailnet/tailscale_status.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_network.dart'
     show isTaildeskReconnectableError;
@@ -1951,8 +1952,10 @@ class VirtualMouseMode with ChangeNotifier {
 
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
+  int? _lastFrameId;
 
   ui.Image? get image => _image;
+  int? get lastFrameId => _lastFrameId;
 
   String id = '';
 
@@ -1972,7 +1975,10 @@ class ImageModel with ChangeNotifier {
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
-  clearImage() => _image = null;
+  clearImage() {
+    _image = null;
+    _lastFrameId = null;
+  }
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
@@ -1995,9 +2001,9 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  onRgba(int display, Uint8List rgba, {int? frameId}) async {
     try {
-      await decodeAndUpdate(display, rgba);
+      await decodeAndUpdate(display, rgba, frameId: frameId);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
@@ -2010,7 +2016,7 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  decodeAndUpdate(int display, Uint8List rgba, {int? frameId}) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final image = await img.decodeImageFromPixels(
@@ -2025,11 +2031,11 @@ class ImageModel with ChangeNotifier {
       image?.dispose();
       return;
     }
-    await update(image);
+    await update(image, frameId: frameId);
   }
 
   Future<void> update(ui.Image? image,
-      {bool Function()? isCurrentSession}) async {
+      {bool Function()? isCurrentSession, int? frameId}) async {
     if (_disposeIfStale(image, isCurrentSession)) return;
     if (_image == null && image != null) {
       if (isDesktop || isWebDesktop) {
@@ -2044,6 +2050,7 @@ class ImageModel with ChangeNotifier {
     if (_disposeIfStale(image, isCurrentSession)) return;
     _image?.dispose();
     _image = image;
+    _lastFrameId = image != null ? frameId : null;
     if (image != null) notifyListeners();
   }
 
@@ -2088,6 +2095,7 @@ class ImageModel with ChangeNotifier {
   void disposeImage() {
     _image?.dispose();
     _image = null;
+    _lastFrameId = null;
   }
 }
 
@@ -3931,6 +3939,17 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  TaildeskTelemetry? taildesk;
+
+  void clear() {
+    speed = null;
+    fps = null;
+    delay = null;
+    targetBitrate = null;
+    codecFormat = null;
+    chroma = null;
+    taildesk = null;
+  }
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3942,6 +3961,11 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  void reset() {
+    _data.clear();
+    notifyListeners();
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
@@ -4004,6 +4028,14 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      final rawTaildesk = evt['taildesk'];
+      if (rawTaildesk is String && rawTaildesk.isNotEmpty) {
+        final parsed = TaildeskTelemetry.tryParse(rawTaildesk);
+        if (parsed != null) {
+          _data.taildesk = parsed;
+          parent.target?.taildeskPath?.updateFromTelemetry(parsed);
+        }
       }
       notifyListeners();
     } catch (e) {
@@ -4136,6 +4168,7 @@ class FFI {
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.resetRestartReconnectState();
+    qualityMonitorModel.reset();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;
     ffiModel.waitForImageDialogShow.value = true;
@@ -4328,8 +4361,16 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
+            final frameId = (const bool.fromEnvironment('TAILDESK') && !isWeb)
+                ? int.tryParse(bind.sessionGetCommonSync(
+                      sessionId: sessionId,
+                      key: kTaildeskFrameKey,
+                      param: display.toString(),
+                    ) ??
+                    '')
+                : null;
             onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
+            await imageModel.onRgba(display, rgba, frameId: frameId);
           } else {
             platformFFI.nextRgba(sessionId, display);
           }

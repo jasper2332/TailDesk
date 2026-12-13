@@ -12,6 +12,7 @@ import 'taildesk_android_network.dart';
 import 'taildesk_android_widgets.dart';
 
 const isTaildeskAndroid = bool.fromEnvironment('TAILDESK');
+const isTaildeskControllerOnly = bool.fromEnvironment('TAILDESK_CONTROLLER_ONLY');
 
 const _channel = MethodChannel('mChannel');
 
@@ -308,7 +309,10 @@ class _TaildeskAndroidConnectionPageState
           ),
           const Padding(
             padding: EdgeInsets.all(16),
-            child: Text('下拉可重新测量延迟，长按电脑可修改备注或移除。需要从电脑控制手机时，打开下方“共享屏幕”。',
+            child: Text(
+                isTaildeskControllerOnly
+                    ? '下拉可重新测量延迟，长按电脑可修改备注或移除。'
+                    : '下拉可重新测量延迟，长按电脑可修改备注或移除。需要从电脑控制手机时，打开下方“共享屏幕”。',
                 style: TextStyle(fontSize: 12)),
           ),
         ],

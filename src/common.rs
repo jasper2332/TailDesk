@@ -37,6 +37,7 @@ use hbb_common::{
 
 use crate::{
     hbbs_http::{create_http_client_async, get_url_for_tls},
+    taildesk::TaildeskEngine,
     ui_interface::{get_api_server as ui_get_api_server, get_option, set_option},
 };
 
@@ -121,6 +122,12 @@ impl Drop for SimpleCallOnReturn {
 }
 
 pub fn global_init() -> bool {
+    #[cfg(all(windows, feature = "tailnet", feature = "vram"))]
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .entry(keys::OPTION_ALLOW_D3D_RENDER.to_owned())
+        .or_insert_with(|| "Y".to_owned());
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]
@@ -693,7 +700,7 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
-    if cfg!(feature = "tailnet") {
+    if !TaildeskEngine::allows_cloud() {
         return;
     }
     test_ipv6_sync();
@@ -792,6 +799,9 @@ async fn test_nat_type_() -> ResultType<bool> {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
+    if !TaildeskEngine::allows_cloud() {
+        return (String::new(), Vec::new(), false);
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -873,13 +883,16 @@ async fn test_rendezvous_server_() {
 }
 
 pub fn test_rendezvous_server() {
-    if cfg!(feature = "tailnet") {
+    if !TaildeskEngine::allows_cloud() {
         return;
     }
     std::thread::spawn(test_rendezvous_server_);
 }
 
 pub fn refresh_rendezvous_server() {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     test_rendezvous_server();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1050,7 +1063,7 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if cfg!(feature = "tailnet") {
+    if !TaildeskEngine::allows_cloud() {
         return;
     }
     if is_custom_client() {
@@ -1172,6 +1185,9 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    if !TaildeskEngine::allows_cloud() {
+        return Ok(());
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -1246,6 +1262,14 @@ pub fn is_setup(name: &str) -> bool {
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
+    configured_rendezvous_server(custom)
+}
+
+// The URL formatter is also tested independently of the active product.
+fn configured_rendezvous_server(custom: String) -> String {
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.host.is_empty() {
@@ -1263,7 +1287,7 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
-    if cfg!(feature = "tailnet") {
+    if !TaildeskEngine::allows_cloud() {
         return String::new();
     }
     if Config::no_register_device() {
@@ -1292,7 +1316,7 @@ fn get_api_server_(api: String, custom: String) -> String {
     if !api.is_empty() {
         return api.to_owned();
     }
-    let s0 = get_custom_rendezvous_server(custom);
+    let s0 = configured_rendezvous_server(custom);
     if !s0.is_empty() {
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
@@ -1350,7 +1374,27 @@ pub fn get_webrtc_enabled() -> bool {
     )
 }
 
+// These belong to a legacy deployment. Keep their stored values intact even
+// when the desktop service and the GUI use separate configuration files.
+pub(crate) fn hides_cloud_option(key: &str) -> bool {
+    TaildeskEngine::hides_cloud_option(key)
+}
+
 pub fn get_local_option(key: &str) -> String {
+    if !TaildeskEngine::allows_cloud() {
+        if hides_cloud_option(key) {
+            return String::new();
+        }
+        if matches!(
+            key,
+            keys::OPTION_ENABLE_TCP_PUNCH
+                | keys::OPTION_ENABLE_UDP_PUNCH
+                | keys::OPTION_ENABLE_IPV6_PUNCH
+                | keys::OPTION_ENABLE_WEBRTC
+        ) {
+            return "N".to_owned();
+        }
+    }
     let v = LocalConfig::get_option(key);
     if key == keys::OPTION_ENABLE_UDP_PUNCH
         || key == keys::OPTION_ENABLE_IPV6_PUNCH
@@ -1467,6 +1511,7 @@ async fn tcp_proxy_request(
     body: &[u8],
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
+    crate::hbbs_http::require_cloud()?;
     let tcp_addr = get_tcp_proxy_addr();
     if tcp_addr.is_empty() {
         bail!("No rendezvous server configured for TCP proxy");
@@ -1712,6 +1757,7 @@ pub async fn post_request_with_status(
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
+    crate::hbbs_http::require_cloud()?;
     if should_use_raw_tcp_for_api(&url) {
         return post_request_via_tcp_proxy_status(&url, &body, header).await;
     }
@@ -2003,6 +2049,7 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    crate::hbbs_http::require_cloud()?;
     with_tcp_proxy_fallback(
         &url,
         &method,
@@ -2154,6 +2201,9 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.key.is_empty() {
@@ -2455,7 +2505,8 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
 
 #[inline]
 pub fn using_public_server() -> bool {
-    crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
+    TaildeskEngine::allows_cloud()
+        && crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
 }
 
 pub struct ThrottledInterval {
@@ -2695,6 +2746,9 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    if hides_cloud_option(key) {
+        return String::new();
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()
@@ -2798,6 +2852,9 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    if !TaildeskEngine::allows_cloud() {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
@@ -3257,6 +3314,38 @@ mod tests {
         assert!(!is_public("hello-rustdesk.com"));
         assert!(!is_public("api.rustdesk.com.evil.test"));
         assert!(!is_public("https://rustdesk.com@evil.test"));
+    }
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_rejects_legacy_settings_without_loading_account_data() {
+        let custom = "server.example.invalid:21116".to_owned();
+        let api = "https://api.example.invalid".to_owned();
+        assert!(get_custom_rendezvous_server(custom.clone()).is_empty());
+        assert!(get_api_server(api.clone(), custom.clone()).is_empty());
+        assert!(get_audit_server(api, custom, "conn".into()).is_empty());
+        assert!(!using_public_server());
+        for key in ["access_token", "user_info", "strategy_timestamp"] {
+            assert!(get_local_option(key).is_empty());
+        }
+        assert!(!hides_cloud_option("lang"));
+        assert!(!hides_cloud_option("2fa"));
+        assert!(!get_tcp_punch_enabled());
+        assert!(!get_udp_punch_enabled());
+        assert!(!get_ipv6_punch_enabled());
+        assert!(!get_webrtc_enabled());
+    }
+
+    #[cfg(feature = "tailnet")]
+    #[tokio::test]
+    async fn taildesk_skips_rendezvous_and_stun_before_resolving_hosts() {
+        assert_eq!(get_rendezvous_server(1).await, (String::new(), vec![], false));
+        assert!(test_ipv6().await.is_none());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            assert_eq!(crate::ipc::get_rendezvous_server(1).await, (String::new(), vec![]));
+            assert!(crate::ipc::get_rendezvous_servers(1).await.is_empty());
+        }
     }
 
     #[test]

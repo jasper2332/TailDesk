@@ -140,6 +140,7 @@ pub fn create_http_client_with_url(url: &str) -> SyncClient {
 }
 
 pub fn create_http_client_with_url_strict(url: &str) -> ResultType<SyncClient> {
+    super::require_cloud()?;
     let parsed_url = url::Url::parse(url)?;
     if parsed_url.scheme() != "https" {
         bail!("Strict HTTP client requires HTTPS: {}", url);
@@ -276,6 +277,7 @@ pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
 }
 
 pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
+    super::require_cloud()?;
     let parsed_url = url::Url::parse(url)?;
     if parsed_url.scheme() != "https" {
         bail!("Strict HTTP client requires HTTPS: {}", url);

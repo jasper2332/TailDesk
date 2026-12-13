@@ -327,15 +327,23 @@ impl MouseCursorService {
     }
 }
 
+// Cursor shapes and positions travel independently of desktop video, including
+// when the capture pipeline is idle or sending a static refinement.
+const CURSOR_PERIOD_MS: u64 = if cfg!(feature = "tailnet") { 16 } else { 33 };
+
 pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
     let svc = MouseCursorService::new(NAME_CURSOR.to_owned(), true);
-    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(&svc.clone(), 33, run_cursor);
+    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(
+        &svc.clone(),
+        CURSOR_PERIOD_MS as _,
+        run_cursor,
+    );
     svc.sp
 }
 
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
-    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), CURSOR_PERIOD_MS as _, run_pos);
     svc.sp
 }
 
@@ -663,7 +671,7 @@ pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
 
     RECORD_CURSOR_POS_RUNNING.store(true, Ordering::SeqCst);
     let handle = thread::spawn(|| {
-        let interval = time::Duration::from_millis(33);
+        let interval = time::Duration::from_millis(CURSOR_PERIOD_MS);
         loop {
             if !RECORD_CURSOR_POS_RUNNING.load(Ordering::SeqCst) {
                 break;
@@ -997,6 +1005,222 @@ pub fn release_device_modifiers() {
     }
 }
 
+#[cfg(any(feature = "tailnet", test))]
+pub(super) mod taildesk_modifiers {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct Held {
+        key: ControlKey,
+        owners: HashSet<i32>,
+        up: KeyEvent,
+    }
+
+    // At most eight entries. Preserve the original injection path even if the
+    // keyboard mode changes between the down and its matching up.
+    #[derive(Default)]
+    struct Modifiers(Vec<Held>);
+
+    fn modifier(event: &KeyEvent) -> Option<ControlKey> {
+        use crate::keyboard::{client::map_key_to_control_key, keycode_to_rdev_key};
+        use key_event::Union;
+
+        let key = match (event.mode.enum_value_or_default(), &event.union) {
+            (KeyboardMode::Map, Some(Union::Chr(code))) => keycode_to_rdev_key(*code),
+            #[cfg(windows)]
+            (KeyboardMode::Translate, Some(Union::Win2winHotkey(code) | Union::Chr(code)))
+                if code >> 16 != 0 =>
+            {
+                rdev::win_key_from_keycode(code >> 16)
+            }
+            (KeyboardMode::Translate, Some(Union::Chr(code))) => keycode_to_rdev_key(*code),
+            (KeyboardMode::Legacy | KeyboardMode::Auto, Some(Union::ControlKey(key)))
+                if crate::is_modifier(event) =>
+            {
+                return key.enum_value().ok();
+            }
+            _ => return None,
+        };
+        map_key_to_control_key(&key)
+    }
+
+    impl Modifiers {
+        fn change(&mut self, id: i32, key: ControlKey, event: &KeyEvent) -> Option<KeyEvent> {
+            let index = self.0.iter().position(|held| held.key == key);
+            if event.press {
+                // A tap must not release a modifier someone is still holding.
+                return index.is_none().then(|| event.clone());
+            }
+            if event.down {
+                if let Some(i) = index {
+                    self.0[i].owners.insert(id);
+                    return None;
+                }
+                let mut up = KeyEvent::new();
+                up.mode = event.mode;
+                up.union = event.union.clone();
+                self.0.push(Held {
+                    key,
+                    owners: HashSet::from([id]),
+                    up,
+                });
+                return Some(event.clone());
+            }
+            self.release_at(id, index?)
+        }
+
+        fn release_at(&mut self, id: i32, index: usize) -> Option<KeyEvent> {
+            let owners = &mut self.0[index].owners;
+            if owners.remove(&id) && owners.is_empty() {
+                Some(self.0.remove(index).up)
+            } else {
+                None
+            }
+        }
+
+        fn release(&mut self, id: i32) -> Vec<KeyEvent> {
+            (0..self.0.len())
+                .rev()
+                .filter_map(|i| self.release_at(id, i))
+                .collect()
+        }
+    }
+
+    fn dispatch(mut event: KeyEvent, mut send: impl FnMut(&KeyEvent)) {
+        if event.press {
+            event.press = false;
+            event.down = true;
+            send(&event);
+            event.down = false;
+        }
+        send(&event);
+    }
+
+    // Serialize transitions through dispatch, but never hold the state lock
+    // while calling Enigo. Legacy mouse/key reconciliation reads it too.
+    #[cfg(feature = "tailnet")]
+    static DISPATCH: Mutex<()> = Mutex::new(());
+    #[cfg(feature = "tailnet")]
+    static HELD: Mutex<Modifiers> = Mutex::new(Modifiers(Vec::new()));
+
+    #[cfg(feature = "tailnet")]
+    pub(crate) fn handle(id: i32, event: &KeyEvent) -> bool {
+        let Some(key) = modifier(event) else {
+            return false;
+        };
+        let _dispatch = DISPATCH.lock().unwrap();
+        let next = HELD.lock().unwrap().change(id, key, event);
+        if let Some(msg) = next {
+            dispatch(msg, handle_key);
+        }
+        true
+    }
+
+    #[cfg(feature = "tailnet")]
+    pub(crate) fn release(id: i32) {
+        let _dispatch = DISPATCH.lock().unwrap();
+        let ups = HELD.lock().unwrap().release(id);
+        for msg in ups {
+            handle_key(&msg);
+        }
+    }
+
+    #[cfg(feature = "tailnet")]
+    pub(super) fn held(key: Key) -> bool {
+        HELD.lock()
+            .unwrap()
+            .0
+            .iter()
+            .any(|held| MODIFIER_MAP.get(&held.key.value()) == Some(&key))
+    }
+
+    #[cfg(all(feature = "tailnet", target_os = "macos"))]
+    pub(super) fn reset_if_idle() {
+        let _dispatch = DISPATCH.lock().unwrap();
+        if HELD.lock().unwrap().0.is_empty() {
+            QUEUE.exec_async(reset_input);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn key(key: ControlKey) -> KeyEvent {
+            let mut event = KeyEvent::new();
+            event.set_control_key(key);
+            event.down = true;
+            event
+        }
+
+        #[test]
+        fn taildesk_tap_and_repeat_do_not_leave_extra_held_keys() {
+            let mut keys = Modifiers::default();
+            let mut event = key(ControlKey::RAlt);
+            let k = modifier(&event).unwrap();
+            event.press = true;
+            let mut sent = Vec::new();
+            dispatch(keys.change(1, k, &event).unwrap(), |msg| {
+                sent.push((msg.down, msg.press));
+            });
+            assert_eq!(sent, [(true, false), (false, false)]);
+            assert!(keys.release(1).is_empty());
+            event.press = false;
+            assert!(keys.change(1, k, &event).unwrap().down);
+            assert!(keys.change(1, k, &event).is_none());
+            event.down = false;
+            assert_eq!(keys.release(1), [event]);
+            assert!(keys.release(1).is_empty());
+        }
+
+        #[test]
+        fn taildesk_overlapping_sessions_release_only_their_own_side() {
+            let mut keys = Modifiers::default();
+            let mut left = key(ControlKey::Control);
+            let mut right = key(ControlKey::RControl);
+            let l = modifier(&left).unwrap();
+            let r = modifier(&right).unwrap();
+            assert!(keys.change(1, l, &left).is_some());
+            assert!(keys.change(1, r, &right).is_some());
+            right.press = true;
+            assert!(keys.change(2, r, &right).is_none());
+            right.press = false;
+            assert!(keys.change(2, r, &right).is_none());
+            left.down = false;
+            right.down = false;
+            assert!(keys.change(2, l, &left).is_none());
+            assert_eq!(keys.release(1), [left]);
+            assert!(keys.change(1, r, &right).is_none());
+            assert_eq!(keys.release(2), [right]);
+        }
+
+        #[test]
+        fn taildesk_mapped_modifiers_release_in_the_original_mode() {
+            #[cfg(windows)]
+            let code = rdev::win_scancode_from_key(RdevKey::ShiftRight).unwrap();
+            #[cfg(target_os = "macos")]
+            let code = rdev::macos_keycode_from_key(RdevKey::ShiftRight).unwrap() as u32;
+            #[cfg(target_os = "linux")]
+            let code = rdev::linux_keycode_from_key(RdevKey::ShiftRight).unwrap();
+            for mode in [KeyboardMode::Map, KeyboardMode::Translate] {
+                let mut keys = Modifiers::default();
+                let mut raw = KeyEvent::new();
+                raw.mode = mode.into();
+                raw.set_chr(code);
+                raw.down = true;
+                let k = modifier(&raw).unwrap();
+                assert_eq!(k, ControlKey::RShift);
+                assert_eq!(keys.change(1, k, &raw).as_ref(), Some(&raw));
+                raw.down = false;
+                let mut up = key(ControlKey::RShift);
+                up.down = false;
+                assert_eq!(keys.change(1, modifier(&up).unwrap(), &up), Some(raw));
+                assert!(keys.release(1).is_empty());
+            }
+        }
+    }
+}
+
 #[inline]
 fn release_record_key(record_key: KeysDown) {
     let func = move || match record_key {
@@ -1042,6 +1266,10 @@ fn fix_modifier(
     en: &mut Enigo,
 ) {
     if get_modifier_state(key1, en) && !modifiers.contains(&EnumOrUnknown::new(key0)) {
+        #[cfg(feature = "tailnet")]
+        if taildesk_modifiers::held(key1) {
+            return;
+        }
         #[cfg(windows)]
         if key0 == ControlKey::Control && get_modifier_state(Key::Alt, en) {
             // AltGr case
@@ -1615,6 +1843,9 @@ fn reset_input() {
 
 #[cfg(target_os = "macos")]
 pub fn reset_input_ondisconn() {
+    #[cfg(feature = "tailnet")]
+    taildesk_modifiers::reset_if_idle();
+    #[cfg(not(feature = "tailnet"))]
     QUEUE.exec_async(reset_input);
 }
 

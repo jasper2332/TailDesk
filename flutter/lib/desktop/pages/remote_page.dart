@@ -10,12 +10,15 @@ import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
 import '../../tailnet/taildesk_session_path.dart';
+import '../../tailnet/taildesk_telemetry.dart';
 import '../../tailnet/tailscale_status.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
+import '../../common/taildesk_session_adapter.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
+import '../../tailnet/taildesk_remote_toolbar.dart';
 import '../../models/model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
@@ -130,6 +133,7 @@ class _RemotePageState extends State<RemotePage>
   Function(bool)? _onEnterOrLeaveImage4Toolbar;
 
   late FFI _ffi;
+  TaildeskSessionAdapter? _taildeskAdapter;
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -157,22 +161,37 @@ class _RemotePageState extends State<RemotePage>
     if (peerAddress != null) {
       _ffi.taildeskPath = TaildeskSessionPathController(
         peerAddress: peerAddress,
-        getImageQuality: () =>
-            bind.sessionGetImageQuality(sessionId: sessionId),
-        setImageQuality: (value) =>
-            bind.sessionSetImageQuality(sessionId: sessionId, value: value),
+        readPath: () => bind.sessionGetCommon(
+          sessionId: sessionId,
+          key: kTaildeskPathKey,
+          param: '',
+        ),
+        triggerWarmup: () => bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: kTaildeskWarmupKey,
+          value: '1',
+        ),
       );
+    }
+    if (const bool.fromEnvironment('TAILDESK')) {
+      _taildeskAdapter = TaildeskSessionAdapter(ffi: _ffi, peerId: widget.id);
+    }
+    if (isMacOS || const bool.fromEnvironment('TAILDESK')) {
+      WidgetsBinding.instance.addObserver(this);
+      _tabStateSubscription =
+          widget.tabController?.state.listen(_onDesktopTabStateChanged);
     }
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
-      WidgetsBinding.instance.addObserver(this);
-      _tabStateSubscription =
-          widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
-      if (const bool.fromEnvironment('TAILDESK')) _ffi.taildeskPath?.start();
+      if (const bool.fromEnvironment('TAILDESK')) {
+        _ffi.taildeskPath?.start();
+        _taildeskAdapter?.attachPresentTracker();
+        unawaited(_taildeskAdapter?.refreshOptions());
+      }
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
@@ -310,12 +329,18 @@ class _RemotePageState extends State<RemotePage>
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
-  void _onMacOSTabStateChanged(DesktopTabState _) {
+  void _onDesktopTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
-      _macOSFullScreenFocusRecovery.cancel();
-      _syncMacOSKeyboardGrab();
+      if (const bool.fromEnvironment('TAILDESK')) {
+        unawaited(_ffi.inputModel.releaseTaildeskModifiers());
+      }
+      if (isMacOS) {
+        _macOSFullScreenFocusRecovery.cancel();
+        _syncMacOSKeyboardGrab();
+      }
       return;
     }
+    if (!isMacOS) return;
     // Tab listeners run synchronously. Defer the selected page so the previous
     // page releases first; a late leave from it can disable the new session.
     scheduleMicrotask(() {
@@ -472,6 +497,10 @@ class _RemotePageState extends State<RemotePage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
+    if (const bool.fromEnvironment('TAILDESK') &&
+        state != AppLifecycleState.resumed) {
+      unawaited(_ffi.inputModel.releaseTaildeskModifiers());
+    }
     if (!isMacOS || _macOSLifecycleState == state) return;
     _macOSLifecycleState = state;
     if (state == AppLifecycleState.resumed) {
@@ -495,6 +524,9 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowBlur() {
     super.onWindowBlur();
+    if (const bool.fromEnvironment('TAILDESK')) {
+      unawaited(_ffi.inputModel.releaseTaildeskModifiers());
+    }
     // On windows, we use `focus` way to handle keyboard better.
     // Now on Linux, there's some rdev issues which will break the input.
     // We disable the `focus` way for Linux temporarily.
@@ -584,6 +616,14 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is restored
     _updatePointerLockCenterIfNeeded();
+    if (const bool.fromEnvironment('TAILDESK') &&
+        mounted &&
+        _taildeskAdapter != null) {
+      _taildeskAdapter!.scheduleFollowWindowFit(
+        _taildeskViewportSize(context),
+        MediaQuery.devicePixelRatioOf(context),
+      );
+    }
   }
 
   // When the window is unminimized, onWindowMaximize or onWindowRestore can be called when the old state was maximized or not.
@@ -593,6 +633,14 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is maximized
     _updatePointerLockCenterIfNeeded();
+    if (const bool.fromEnvironment('TAILDESK') &&
+        mounted &&
+        _taildeskAdapter != null) {
+      _taildeskAdapter!.scheduleFollowWindowFit(
+        _taildeskViewportSize(context),
+        MediaQuery.devicePixelRatioOf(context),
+      );
+    }
   }
 
   @override
@@ -600,6 +648,22 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowResize();
     // Update pointer lock center when window is resized
     _updatePointerLockCenterIfNeeded();
+    if (const bool.fromEnvironment('TAILDESK') &&
+        mounted &&
+        _taildeskAdapter != null) {
+      _taildeskAdapter!.scheduleFollowWindowFit(
+        _taildeskViewportSize(context),
+        MediaQuery.devicePixelRatioOf(context),
+      );
+    }
+  }
+
+  Size _taildeskViewportSize(BuildContext ctx) {
+    final canvasSize = _ffi.canvasModel.getSize();
+    if (canvasSize.width > 0 && canvasSize.height > 0) {
+      return canvasSize;
+    }
+    return MediaQuery.sizeOf(ctx);
   }
 
   @override
@@ -630,6 +694,9 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMinimize() {
     super.onWindowMinimize();
+    if (const bool.fromEnvironment('TAILDESK')) {
+      unawaited(_ffi.inputModel.releaseTaildeskModifiers());
+    }
     WakelockManager.disable(_uniqueKey);
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();
@@ -674,7 +741,9 @@ class _RemotePageState extends State<RemotePage>
       if (closeSession) {
         _releaseMacOSRemoteInput();
       }
-      _tabStateSubscription?.cancel();
+    }
+    _tabStateSubscription?.cancel();
+    if (isMacOS || const bool.fromEnvironment('TAILDESK')) {
       WidgetsBinding.instance.removeObserver(this);
     }
     super.dispose();
@@ -709,6 +778,11 @@ class _RemotePageState extends State<RemotePage>
       path?.dispose();
       _ffi.taildeskPath = null;
     }
+    if (closeSession && const bool.fromEnvironment('TAILDESK')) {
+      await _ffi.inputModel.releaseTaildeskModifiers();
+    }
+    _taildeskAdapter?.dispose();
+    _taildeskAdapter = null;
     await _ffi.close(closeSession: closeSession);
     _timer?.cancel();
     _ffi.dialogManager.dismissAll();
@@ -731,24 +805,65 @@ class _RemotePageState extends State<RemotePage>
       );
 
   Widget buildBody(BuildContext context) {
-    remoteToolbar(BuildContext context) => RemoteToolbar(
-          id: widget.id,
-          ffi: _ffi,
-          state: widget.toolbarState,
-          onEnterOrLeaveImageSetter: (id, func) {
-            _instanceIdOnEnterOrLeaveImage4Toolbar = id;
-            _onEnterOrLeaveImage4Toolbar = func;
-          },
-          onEnterOrLeaveImageCleaner: (id) {
-            // If _instanceIdOnEnterOrLeaveImage4Toolbar != id
-            // it means `_onEnterOrLeaveImage4Toolbar` is not set or it has been changed to another toolbar.
-            if (_instanceIdOnEnterOrLeaveImage4Toolbar == id) {
-              _instanceIdOnEnterOrLeaveImage4Toolbar = null;
-              _onEnterOrLeaveImage4Toolbar = null;
-            }
-          },
-          setRemoteState: setState,
+    remoteToolbar(BuildContext context) {
+      if (const bool.fromEnvironment('TAILDESK') && _taildeskAdapter != null) {
+        final adapter = _taildeskAdapter!;
+        return ListenableBuilder(
+          listenable: adapter,
+          builder: (ctx, _) => Obx(() => TaildeskRemoteToolbar(
+                state: adapter.buildToolbarState(
+                  fullscreen: stateGlobal.fullscreen.value,
+                ),
+                pathController: _ffi.taildeskPath,
+                onSelectQuality: adapter.setQuality,
+                onSwitchDisplay: adapter.switchDisplay,
+                onSetViewStyle: adapter.setViewStyle,
+                onFitResolution: () {
+                  adapter.fitDisplayResolution(
+                    _taildeskViewportSize(ctx),
+                    MediaQuery.devicePixelRatioOf(ctx),
+                  );
+                },
+                onToggleFollowWindowResolution: (enabled) =>
+                    adapter.setFollowWindowResolution(
+                  enabled,
+                  logicalSize: _taildeskViewportSize(ctx),
+                  dpr: MediaQuery.devicePixelRatioOf(ctx),
+                ),
+                onToggleVirtualDisplay: adapter.toggleVirtualDisplay,
+                onUnplugAllVirtualDisplays: adapter.unplugAllVirtualDisplays,
+                onToggleMute: adapter.toggleMute,
+                onToggleClipboard: adapter.toggleClipboard,
+                onReleaseModifiers: adapter.releaseModifiers,
+                onToggleDiagnostics: adapter.toggleDiagnostics,
+                onOpenFileTransfer: () => adapter.openFileTransfer(ctx),
+                onToggleFullscreen: () {
+                  stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
+                },
+                onRetryDirect: _ffi.taildeskPath?.triggerRebind,
+                onClose: () => clientClose(sessionId, _ffi),
+              )),
         );
+      }
+      return RemoteToolbar(
+        id: widget.id,
+        ffi: _ffi,
+        state: widget.toolbarState,
+        onEnterOrLeaveImageSetter: (id, func) {
+          _instanceIdOnEnterOrLeaveImage4Toolbar = id;
+          _onEnterOrLeaveImage4Toolbar = func;
+        },
+        onEnterOrLeaveImageCleaner: (id) {
+          // If _instanceIdOnEnterOrLeaveImage4Toolbar != id
+          // it means `_onEnterOrLeaveImage4Toolbar` is not set or it has been changed to another toolbar.
+          if (_instanceIdOnEnterOrLeaveImage4Toolbar == id) {
+            _instanceIdOnEnterOrLeaveImage4Toolbar = null;
+            _onEnterOrLeaveImage4Toolbar = null;
+          }
+        },
+        setRemoteState: setState,
+      );
+    }
 
     bodyWidget() {
       return Stack(
@@ -1032,20 +1147,72 @@ class _RemotePageState extends State<RemotePage>
       ),
     );
     final path = _ffi.taildeskPath;
-    if (path != null) {
+    if (path != null && !const bool.fromEnvironment('TAILDESK')) {
       paints.add(Positioned(
-        left: 10,
-        top: 10,
+        left: 12,
+        top: 12,
         child: ListenableBuilder(
           listenable: path,
-          builder: (context, _) => path.path == TaildeskPath.relay
-              ? ActionChip(
-                  label: Text(path.rebindInProgress
-                      ? '${path.label} · 打洞中…'
-                      : '${path.label} · 重新打洞'),
-                  onPressed: path.rebindInProgress ? null : path.triggerRebind,
-                )
-              : const SizedBox.shrink(),
+          builder: (context, _) {
+            final show = path.path == TaildeskPath.relay ||
+                path.path == TaildeskPath.peerRelay ||
+                path.rebindInProgress;
+            if (!show) return const SizedBox.shrink();
+            return Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: (!path.canRetryDirect || path.rebindInProgress)
+                    ? null
+                    : path.triggerRebind,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xD80F172A),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: (path.rebindInProgress
+                              ? const Color(0xFF06B6D4)
+                              : const Color(0xFFF59E0B))
+                          .withOpacity(0.55),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (path.rebindInProgress)
+                        const SizedBox(
+                          width: 11,
+                          height: 11,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            color: Color(0xFF38BDF8),
+                          ),
+                        )
+                      else
+                        const Icon(
+                          Icons.sync_alt,
+                          size: 13,
+                          color: Color(0xFFFBBF24),
+                        ),
+                      const SizedBox(width: 6),
+                      Text(
+                        path.rebindInProgress
+                            ? path.label
+                            : '${path.label} · 尝试直连',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
         ),
       ));
     }

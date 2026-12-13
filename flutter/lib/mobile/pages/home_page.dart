@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/mobile/pages/server_page.dart';
-import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'server_page.dart';
+import 'settings_page.dart';
+import 'taildesk_android_settings_page.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
@@ -57,11 +58,15 @@ class HomePageState extends State<HomePage> {
         ));
       }
     }
-    if (isAndroid && !bind.isOutgoingOnly()) {
+    if (isAndroid && !bind.isOutgoingOnly() && !isTaildeskControllerOnly) {
       _chatPageTabIndex = _pages.length;
       _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
     }
-    _pages.add(SettingsPage());
+    _pages.add(
+      (isAndroid && isTaildeskControllerOnly)
+          ? const TaildeskAndroidSettingsPage()
+          : SettingsPage(),
+    );
   }
 
   @override

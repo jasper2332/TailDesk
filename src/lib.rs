@@ -15,8 +15,7 @@ mod server;
 pub use self::server::*;
 mod client;
 mod lan;
-#[cfg(any(feature = "tailnet", test))]
-mod tailnet;
+mod taildesk;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

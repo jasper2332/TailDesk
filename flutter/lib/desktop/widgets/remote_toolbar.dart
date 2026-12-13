@@ -842,6 +842,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       state: widget.state,
       setFullscreen: _setFullscreen,
     ));
+    if (const bool.fromEnvironment('TAILDESK')) {
+      toolbarItems.add(_TaildeskDiagnosticsMenu(ffi: widget.ffi));
+    }
     // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn) {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
@@ -1972,7 +1975,9 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           final v = data as List<TRadioMenu<String>>;
           return _SubmenuButton(
             ffi: widget.ffi,
-            child: Text(translate('Image Quality')),
+            child: Text(const bool.fromEnvironment('TAILDESK')
+                ? '画质模式'
+                : translate('Image Quality')),
             menuChildren: v
                 .map((e) => RdoMenuButton<String>(
                     value: e.value,
@@ -2995,6 +3000,40 @@ class _RecordMenu extends StatelessWidget {
       hoverColor: recordingModel.start
           ? _ToolbarTheme.hoverRedColor
           : _ToolbarTheme.hoverBlueColor,
+    );
+  }
+}
+
+class _TaildeskDiagnosticsMenu extends StatelessWidget {
+  final FFI ffi;
+
+  const _TaildeskDiagnosticsMenu({Key? key, required this.ffi})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: ffi.qualityMonitorModel,
+      builder: (context, _) {
+        final active = ffi.qualityMonitorModel.show;
+        return _IconMenuButton(
+          icon: Icon(
+            Icons.speed,
+            size: 18,
+            color: active ? const Color(0xFF38BDF8) : Colors.white,
+          ),
+          tooltip: '性能诊断',
+          onPressed: () async {
+            await bind.sessionToggleOption(
+              sessionId: ffi.sessionId,
+              value: 'show-quality-monitor',
+            );
+            await ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
+          },
+          color: _ToolbarTheme.blueColor,
+          hoverColor: _ToolbarTheme.hoverBlueColor,
+        );
+      },
     );
   }
 }

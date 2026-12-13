@@ -23,6 +23,7 @@ import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
 import '../common.dart';
 import '../consts.dart';
+import '../tailnet/taildesk_telemetry.dart';
 
 /// Mouse button enum.
 enum MouseButtons { left, right, wheel, back, forward }
@@ -645,7 +646,7 @@ class InputModel {
       if (!alt) {
         alt = true;
       }
-      toReleaseKeys.lastLAltKeyEvent = upEvent(e);
+      toReleaseKeys.lastRAltKeyEvent = upEvent(e);
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       if (!ctrl) {
         ctrl = true;
@@ -1453,6 +1454,20 @@ class InputModel {
     await _sendMouseUnchecked(type, button);
   }
 
+  Future<void> releaseTaildeskModifiers() async {
+    toReleaseKeys.release(handleKeyEvent);
+    toReleaseRawKeys.release(handleRawKeyEvent);
+    resetModifiers();
+    if (!const bool.fromEnvironment('TAILDESK') || isWeb) return;
+    try {
+      await bind.sessionSetCommon(
+        sessionId: sessionId,
+        key: kTaildeskReleaseModifiersKey,
+        value: '1',
+      );
+    } catch (_) {}
+  }
+
   void enterOrLeave(bool enter) {
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
@@ -1470,6 +1485,13 @@ class InputModel {
     // Fix status
     if (!enter) {
       resetModifiers();
+      if (const bool.fromEnvironment('TAILDESK') && !isWeb) {
+        unawaited(bind.sessionSetCommon(
+          sessionId: sessionId,
+          key: kTaildeskReleaseModifiersKey,
+          value: '1',
+        ));
+      }
     }
     _relativeMouse.onEnterOrLeaveImage(enter);
     _flingTimer?.cancel();

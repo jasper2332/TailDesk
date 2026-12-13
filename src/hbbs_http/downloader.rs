@@ -73,6 +73,7 @@ pub fn download_file(
     path: Option<PathBuf>,
     options: DownloadOptions,
 ) -> ResultType<String> {
+    super::require_cloud()?;
     let id = url.clone();
     let (tx, rx) = unbounded_channel();
     {

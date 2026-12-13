@@ -1967,6 +1967,14 @@ class RustdeskImpl {
     throw UnimplementedError("sessionGetCommonSync");
   }
 
+  Future<String?> sessionGetCommon(
+      {required UuidValue sessionId,
+      required String key,
+      required String param,
+      dynamic hint}) {
+    return Future.value(null);
+  }
+
   Future<void> sessionTakeScreenshot(
       {required UuidValue sessionId, required int display, dynamic hint}) {
     throw UnimplementedError("sessionTakeScreenshot");

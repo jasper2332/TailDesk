@@ -73,7 +73,8 @@ Future<List<InternetAddress>> _systemLookup(String host) =>
 Future<String?> resolveTaildeskTarget(String input,
     {TaildeskLookup lookup = _systemLookup}) async {
   final value = input.trim();
-  if (isTailnetAddress(value)) return value;
+  final direct = taildeskPeerAddress(value);
+  if (direct != null) return direct;
   // Names need at least one letter, so numeric RustDesk IDs and other IPv4
   // networks are rejected without a DNS query.
   if (!RegExp(r'^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$').hasMatch(value) ||

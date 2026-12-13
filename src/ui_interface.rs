@@ -24,7 +24,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::common::SOFTWARE_UPDATE_URL;
+use crate::{
+    common::{hides_cloud_option, SOFTWARE_UPDATE_URL},
+    hbbs_http::CLOUD_DISABLED,
+    taildesk::TaildeskEngine,
+};
 #[cfg(feature = "flutter")]
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
@@ -147,6 +151,9 @@ pub fn show_run_without_install() -> bool {
 
 #[inline]
 pub fn get_license() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         #[cfg(feature = "flutter")]
@@ -171,6 +178,9 @@ pub fn refresh_options() {
 
 #[inline]
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
+    if hides_cloud_option(key.as_ref()) {
+        return String::new();
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let map = OPTIONS.lock().unwrap();
@@ -221,6 +231,9 @@ pub fn use_texture_render() -> bool {
 
 #[inline]
 pub fn is_option_fixed(key: &str) -> bool {
+    if hides_cloud_option(key) {
+        return false;
+    }
     config::OVERWRITE_DISPLAY_SETTINGS
         .read()
         .unwrap()
@@ -240,6 +253,9 @@ pub fn get_local_option(key: String) -> String {
 #[inline]
 #[cfg(feature = "flutter")]
 pub fn get_hard_option(key: String) -> String {
+    if hides_cloud_option(&key) {
+        return String::new();
+    }
     config::HARD_SETTINGS
         .read()
         .unwrap()
@@ -255,12 +271,17 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
-    LocalConfig::set_option(key.clone(), value);
+    if !hides_cloud_option(&key) {
+        LocalConfig::set_option(key, value);
+    }
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL
 /// by prepending the API server address.
 pub fn resolve_avatar_url(avatar: String) -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     let avatar = avatar.trim().to_owned();
     if avatar.starts_with('/') {
         let api_server = get_api_server();
@@ -274,13 +295,18 @@ pub fn resolve_avatar_url(avatar: String) -> String {
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_local_flutter_option(key: String) -> String {
+    if hides_cloud_option(&key) {
+        return String::new();
+    }
     LocalConfig::get_flutter_option(&key)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn set_local_flutter_option(key: String, value: String) {
-    LocalConfig::set_flutter_option(key, value);
+    if !hides_cloud_option(&key) {
+        LocalConfig::set_flutter_option(key, value);
+    }
 }
 
 #[cfg(feature = "flutter")]
@@ -309,6 +335,9 @@ pub fn forget_password(id: String) {
 
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
+    if !TaildeskEngine::visible_peer(&id) || hides_cloud_option(&name) {
+        return String::new();
+    }
     let c = PeerConfig::load(&id);
     c.options.get(&name).unwrap_or(&"".to_owned()).to_owned()
 }
@@ -316,6 +345,9 @@ pub fn get_peer_option(id: String, name: String) -> String {
 #[inline]
 #[cfg(feature = "flutter")]
 pub fn get_peer_flutter_option(id: String, name: String) -> String {
+    if !TaildeskEngine::visible_peer(&id) || hides_cloud_option(&name) {
+        return String::new();
+    }
     let c = PeerConfig::load(&id);
     c.ui_flutter.get(&name).unwrap_or(&"".to_owned()).to_owned()
 }
@@ -323,6 +355,9 @@ pub fn get_peer_flutter_option(id: String, name: String) -> String {
 #[inline]
 #[cfg(feature = "flutter")]
 pub fn set_peer_flutter_option(id: String, name: String, value: String) {
+    if !TaildeskEngine::visible_peer(&id) || hides_cloud_option(&name) {
+        return;
+    }
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
         c.ui_flutter.remove(&name);
@@ -334,6 +369,9 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
+    if !TaildeskEngine::visible_peer(&id) || hides_cloud_option(&name) {
+        return;
+    }
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
         c.options.remove(&name);
@@ -355,15 +393,28 @@ pub fn get_options() -> String {
             Config::get_options()
         }
     };
+    visible_options_json(&options)
+}
+
+fn visible_options_json(options: &HashMap<String, String>) -> String {
     let mut m = serde_json::Map::new();
-    for (k, v) in options.iter() {
-        m.insert(k.into(), v.to_owned().into());
+    for (k, v) in options {
+        if !hides_cloud_option(k) {
+            m.insert(k.into(), v.to_owned().into());
+        }
     }
     serde_json::to_string(&m).unwrap_or_default()
 }
 
 #[inline]
 pub fn test_if_valid_server(host: String, test_with_proxy: bool) -> String {
+    #[cfg(feature = "tailnet")]
+    if !TaildeskEngine::allows_cloud() {
+        return TaildeskEngine::validate_peer(&host)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+    }
     hbb_common::socket_client::test_if_valid_server(&host, test_with_proxy)
 }
 
@@ -422,7 +473,35 @@ pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
 }
 
+// A filtered settings page can only submit the keys it knows about. Treat its
+// payload as changes, preserving absent settings such as TOTP and trusted devices.
+fn merge_visible_options(
+    mut current: HashMap<String, String>,
+    mut changes: HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    changes.retain(|key, _| !hides_cloud_option(key));
+    if changes.is_empty() {
+        return None;
+    }
+    current.extend(changes);
+    Some(current)
+}
+
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+    if TaildeskEngine::allows_cloud() {
+        return apply_options(m);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let current = OPTIONS.lock().unwrap().clone();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let current = Config::get_options();
+    if let Some(options) = merge_visible_options(current, m) {
+        apply_options(options)?;
+    }
+    Ok(())
+}
+
+fn apply_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !crate::trusted_devices::config::changes_authentication(&m) {
@@ -453,11 +532,15 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
     } else {
         options.insert(key, value);
     }
-    try_set_options(options)
+    // Explicit removals must survive the complete authentication snapshot.
+    apply_options(options)
 }
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if hides_cloud_option(&key) {
+        return;
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -714,7 +797,17 @@ pub fn set_permanent_password_with_result(password: String) -> bool {
 
 #[inline]
 pub fn get_peer(id: String) -> PeerConfig {
-    PeerConfig::load(&id)
+    if !TaildeskEngine::visible_peer(&id) {
+        return PeerConfig::default();
+    }
+    let mut peer = PeerConfig::load(&id);
+    if !TaildeskEngine::allows_cloud() {
+        peer.password.clear();
+        peer.trusted_device_v2.clear();
+        peer.options.retain(|key, _| !hides_cloud_option(key));
+        peer.ui_flutter.retain(|key, _| !hides_cloud_option(key));
+    }
+    peer
 }
 
 #[inline]
@@ -847,7 +940,11 @@ pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
         ),
         (
             "hash",
-            base64::encode(p.password, base64::Variant::Original),
+            if TaildeskEngine::allows_cloud() {
+                base64::encode(p.password, base64::Variant::Original)
+            } else {
+                String::new()
+            },
         ),
     ])
 }
@@ -862,6 +959,7 @@ pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
     config::LanPeers::load()
         .peers
         .iter()
+        .filter(|peer| TaildeskEngine::visible_peer(&peer.id))
         .map(|peer| {
             HashMap::<&str, String>::from_iter([
                 ("id", peer.id.clone()),
@@ -898,6 +996,10 @@ pub fn reset_async_job_status() {
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn change_id(id: String) {
+    if !TaildeskEngine::allows_cloud() {
+        *ASYNC_JOB_STATUS.lock().unwrap() = CLOUD_DISABLED.to_owned();
+        return;
+    }
     reset_async_job_status();
     let old_id = get_id();
     std::thread::spawn(move || {
@@ -907,6 +1009,9 @@ pub fn change_id(id: String) {
 
 #[inline]
 pub fn http_request(url: String, method: String, body: Option<String>, header: String) {
+    if !TaildeskEngine::allows_cloud() {
+        return;
+    }
     // Respond to concurrent requests for resources
     let current_request = ASYNC_HTTP_STATUS.clone();
     current_request
@@ -927,6 +1032,9 @@ pub fn http_request(url: String, method: String, body: Option<String>, header: S
 
 #[inline]
 pub fn get_async_http_status(url: String) -> Option<String> {
+    if !TaildeskEngine::allows_cloud() {
+        return Some(CLOUD_DISABLED.to_owned());
+    }
     match ASYNC_HTTP_STATUS.lock().unwrap().get(&url) {
         None => None,
         Some(_str) => Some(_str.to_string()),
@@ -936,6 +1044,10 @@ pub fn get_async_http_status(url: String) -> Option<String> {
 #[inline]
 #[cfg(not(feature = "flutter"))]
 pub fn post_request(url: String, body: String, header: String) {
+    if !TaildeskEngine::allows_cloud() {
+        *ASYNC_JOB_STATUS.lock().unwrap() = CLOUD_DISABLED.to_owned();
+        return;
+    }
     *ASYNC_JOB_STATUS.lock().unwrap() = " ".to_owned();
     std::thread::spawn(move || {
         *ASYNC_JOB_STATUS.lock().unwrap() = match crate::post_request_sync(url, body, &header) {
@@ -1099,6 +1211,9 @@ pub fn video_save_directory(root: bool) -> String {
 
 #[inline]
 pub fn get_api_server() -> String {
+    if !TaildeskEngine::allows_cloud() {
+        return String::new();
+    }
     crate::get_api_server(
         get_option("api-server"),
         get_option("custom-rendezvous-server"),
@@ -1131,6 +1246,9 @@ impl DeployResult {
 }
 
 pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
+    if !TaildeskEngine::allows_cloud() {
+        return DeployResult::Error(CLOUD_DISABLED.to_owned());
+    }
     if Config::no_register_device() {
         return DeployResult::Error("Cannot deploy an unregistrable device!".to_owned());
     }
@@ -1293,7 +1411,7 @@ pub fn recent_sessions_updated() -> bool {
 pub fn new_remote(id: String, remote_type: String, force_relay: bool) {
     let mut lock = CHILDREN.lock().unwrap();
     let mut args = vec![format!("--{}", remote_type), id.clone()];
-    if force_relay {
+    if TaildeskEngine::allows_cloud() && force_relay {
         args.push("".to_string()); // password
         args.push("--relay".to_string());
     }
@@ -1354,12 +1472,18 @@ pub fn account_auth_result() -> String {
 
 #[cfg(feature = "flutter")]
 pub fn set_user_default_option(key: String, value: String) {
+    if hides_cloud_option(&key) {
+        return;
+    }
     use hbb_common::config::UserDefaultConfig;
     UserDefaultConfig::load().set(key, value);
 }
 
 #[cfg(feature = "flutter")]
 pub fn get_user_default_option(key: String) -> String {
+    if hides_cloud_option(&key) {
+        return String::new();
+    }
     use hbb_common::config::UserDefaultConfig;
     UserDefaultConfig::load().get(&key)
 }
@@ -1550,6 +1674,9 @@ pub async fn change_id_shared(id: String, old_id: String) -> String {
 }
 
 pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
+    if !TaildeskEngine::allows_cloud() {
+        return "TailDesk uses device addresses";
+    }
     if !hbb_common::is_valid_custom_id(&id) {
         log::debug!(
             "debugging invalid id: \"{id}\", len: {}, base64: \"{}\"",
@@ -1672,7 +1799,7 @@ async fn check_id(
 
 // if it's relay id, return id processed, otherwise return original id
 pub fn handle_relay_id(id: &str) -> &str {
-    if id.ends_with(r"\r") || id.ends_with(r"/r") {
+    if TaildeskEngine::allows_cloud() && (id.ends_with(r"\r") || id.ends_with(r"/r")) {
         &id[0..id.len() - 2]
     } else {
         id
@@ -1768,6 +1895,51 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_bulk_options_hide_cloud_and_preserve_absent_authentication() {
+        use std::collections::HashMap;
+        let settings = HashMap::from([
+            ("key".to_owned(), "original".to_owned()),
+            ("access_token".into(), "original".into()),
+            ("custom-rendezvous-server".into(), "original".into()),
+            ("relay-server".into(), "original".into()),
+            ("api-server".into(), "original".into()),
+            ("preset-address-book-password".into(), "original".into()),
+            ("2fa".into(), "unchanged".into()),
+            ("enable-trusted-devices".into(), "Y".into()),
+            ("trusted-device-expiration-days".into(), "7".into()),
+            ("audio-input".into(), "speaker".into()),
+        ]);
+        let visible = super::visible_options_json(&settings);
+        assert!(!visible.contains("original"));
+        let mut changes = HashMap::from([("key".to_owned(), "ignored".to_owned())]);
+        assert!(super::merge_visible_options(settings.clone(), changes.clone()).is_none());
+        changes.insert("audio-input".into(), "microphone".into());
+        let updated = super::merge_visible_options(settings, changes).unwrap();
+        assert_eq!(updated["key"], "original");
+        assert_eq!(updated["2fa"], "unchanged");
+        assert_eq!(updated["enable-trusted-devices"], "Y");
+        assert_eq!(updated["trusted-device-expiration-days"], "7");
+        assert_eq!(updated["audio-input"], "microphone");
+    }
+
+    #[cfg(feature = "tailnet")]
+    #[test]
+    fn taildesk_keeps_tailnet_addresses_and_rejects_cloud_commands() {
+        let peer = "100.64.1.2:21118";
+        assert!(super::test_if_valid_server(peer.to_owned(), false).is_empty());
+        assert!(!super::test_if_valid_server("server.example.invalid".into(), false).is_empty());
+        let relay = "100.64.1.2/r";
+        assert_eq!(super::handle_relay_id(relay), relay);
+        assert!(!super::test_if_valid_server(relay.into(), false).is_empty());
+        assert!(super::resolve_avatar_url("https://example.invalid/avatar".into()).is_empty());
+        assert!(matches!(super::deploy_device(String::new(), None), super::DeployResult::Error(_)));
+        let url = "https://example.invalid/api/ab".to_owned();
+        super::http_request(url.clone(), "GET".into(), None, String::new());
+        assert_eq!(super::get_async_http_status(url).as_deref(), Some(super::CLOUD_DISABLED));
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

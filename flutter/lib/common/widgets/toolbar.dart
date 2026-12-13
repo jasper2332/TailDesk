@@ -12,6 +12,7 @@ import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
+import 'package:flutter_hbb/tailnet/taildesk_telemetry.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -830,15 +831,47 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
   ], ownedActionIds: _kToolbarViewStyleActionIds);
 }
 
+Future<List<TRadioMenu<String>>> toolbarTaildeskQuality(
+    BuildContext context, String id, FFI ffi) async {
+  final raw = await bind.sessionGetPeerOption(
+      sessionId: ffi.sessionId, name: kTaildeskQualityOption);
+  final groupValue = TaildeskQualityProfile.fromValue(raw).value;
+  onChanged(String? value) async {
+    if (value == null) return;
+    await bind.sessionPeerOption(
+        sessionId: ffi.sessionId, name: kTaildeskQualityOption, value: value);
+  }
+
+  final actions = {
+    TaildeskQualityProfile.smartOffice: kShortcutActionImageQualityBest,
+    TaildeskQualityProfile.textUltra: kShortcutActionImageQualityBalanced,
+    TaildeskQualityProfile.smooth: kShortcutActionImageQualityLow,
+  };
+
+  return _registerRadioMenuShortcuts(
+    ffi,
+    TaildeskQualityProfile.values
+        .map((profile) => TRadioMenu<String>(
+              child: Text(profile.label),
+              value: profile.value,
+              groupValue: groupValue,
+              onChanged: onChanged,
+              actionId: actions[profile],
+            ))
+        .toList(),
+    ownedActionIds: _kToolbarImageQualityActionIds,
+  );
+}
+
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
+  if (const bool.fromEnvironment('TAILDESK')) {
+    return toolbarTaildeskQuality(context, id, ffi);
+  }
   final groupValue =
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
   onChanged(String? value) async {
     if (value == null) return;
-    if (const bool.fromEnvironment('TAILDESK')) {
-      ffi.taildeskPath?.userSelectedQuality();
-    }
     await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
   }
 
@@ -875,6 +908,10 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
 
 Future<List<TRadioMenu<String>>> toolbarCodec(
     BuildContext context, String id, FFI ffi) async {
+  if (const bool.fromEnvironment('TAILDESK')) {
+    return _registerRadioMenuShortcuts<String>(ffi, [],
+        ownedActionIds: _kToolbarCodecActionIds);
+  }
   final sessionId = ffi.sessionId;
   final alternativeCodecs =
       await bind.sessionAlternativeCodecs(sessionId: sessionId);
@@ -1186,7 +1223,8 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
 
   // 444
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
-  if (versionCmp(pi.version, "1.2.4") >= 0 &&
+  if (!const bool.fromEnvironment('TAILDESK') &&
+      versionCmp(pi.version, "1.2.4") >= 0 &&
       (codec_format == "AV1" || codec_format == "VP9")) {
     final option = 'i444';
     final value =

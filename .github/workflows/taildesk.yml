@@ -64,7 +64,7 @@ jobs:
 
           platforms = [
               {"os": "windows-2022", "name": "windows-x64", "rust": "1.75", "triplet": "x64-windows-static"},
-              {"os": "macos-15", "name": "macos-arm64", "rust": "1.81", "triplet": "arm64-osx"},
+              {"os": "macos-26", "name": "macos-arm64", "rust": "1.81", "triplet": "arm64-osx"},
               {"os": "macos-15-intel", "name": "macos-x64", "rust": "1.81", "triplet": "x64-osx"},
           ]
           selection = os.environ["TAILDESK_PLATFORM"]
@@ -163,6 +163,19 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+      - name: Ensure unzip for Flutter on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          # Test in the same Git Bash environment as flutter-action's setup.sh.
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --version=6.0.0.20250209 --yes --no-progress
+            tools="$(cygpath -u "$ChocolateyInstall")/lib/unzip/tools"
+            export PATH="$tools:$PATH"
+            cygpath -w "$tools" >> "$GITHUB_PATH"
+          fi
+          unzip -v
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
@@ -183,23 +196,62 @@ jobs:
       - name: Install CMake required by pinned vcpkg
         run: |
           python -c "from pathlib import Path; Path('.cache/vcpkg-binaries').mkdir(parents=True, exist_ok=True)"
-          python -m pip install cmake==4.3.0
+          python -m pip install --only-binary=:all: cmake==4.3.0
       - name: Compile ScreenCaptureKit bridge with the runner SDK
         if: runner.os == 'macOS'
         shell: bash
         run: |
           xcrun --sdk macosx clang -fobjc-arc -fblocks -fno-modules -Werror=unguarded-availability-new \
             -mmacosx-version-min=12.3 -c libs/scrap/src/quartz/screen_capture.m -o "$RUNNER_TEMP/td-sck.o"
-      - name: Install macOS native tools
+      - name: Prepare macOS tools from Xcode and prebuilt binaries
         if: runner.os == 'macOS'
         shell: bash
+        timeout-minutes: 5
         run: |
-          echo "MACOSX_DEPLOYMENT_TARGET=12.3" >> "$GITHUB_ENV"
-          brew install llvm pkg-config
-          if ! command -v pod >/dev/null; then brew install cocoapods; fi
-          curl -fsSL https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o "$RUNNER_TEMP/nasm.zip"
-          unzip -q "$RUNNER_TEMP/nasm.zip" -d "$RUNNER_TEMP/nasm"
-          echo "$RUNNER_TEMP/nasm/nasm-2.16.03" >> "$GITHUB_PATH"
+          # Use the selected Xcode SDK and its matching libclang for bindgen.
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          clang="$(xcrun --sdk macosx --find clang)"
+          for dir in "$(dirname "$clang")/../lib" /opt/homebrew/opt/llvm*/lib /usr/local/opt/llvm*/lib; do
+            if [[ -f "$dir/libclang.dylib" ]] && python -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).clang_createIndex' "$dir/libclang.dylib"; then
+              libclang="$dir"
+              break
+            fi
+          done
+          : "${libclang:?No loadable libclang.dylib found for bindgen}"
+          {
+            echo "MACOSX_DEPLOYMENT_TARGET=12.3"
+            echo "SDKROOT=$sdk"
+            echo "LIBCLANG_PATH=$libclang"
+          } >> "$GITHUB_ENV"
+
+          # Both hosted images include CocoaPods, pkgconf and zstd.
+          tools="$RUNNER_TEMP/taildesk-tools"
+          mkdir -p "$tools/bin"
+          export PATH="$tools/bin:$PATH"
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          if ! command -v pkg-config >/dev/null; then
+            pkgconf="$(command -v pkgconf)"
+            ln -s "$pkgconf" "$tools/bin/pkg-config"
+          fi
+          pkg-config --version
+          pod --version
+
+          # The upstream 2.16.03 macOS zip has only Intel slices. Use native
+          # binaries on both hosts, without invoking a solver or Rosetta.
+          case "${{ matrix.name }}:$(uname -m)" in
+            macos-arm64:arm64)
+              package=osx-arm64/nasm-2.16.03-h99b78c6_1.conda
+              sha256=a1d8b8f6be3ccf94d8f29920a61fa83e4a94da84e8f0bdec4a5937092d56e59d ;;
+            macos-x64:x86_64)
+              package=osx-64/nasm-2.16.03-hfdf4475_1.conda
+              sha256=67e4730cee8b72abdcd587e3407dad7eb5fb97b07754c673cb20583d2e528ac0 ;;
+            *) echo "::error::Unexpected macOS runner architecture $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL --retry 2 --connect-timeout 10 --max-time 45 \
+            "https://conda.anaconda.org/conda-forge/$package" -o "$tools/nasm.conda"
+          echo "$sha256  $tools/nasm.conda" | shasum -a 256 -c -
+          unzip -p "$tools/nasm.conda" 'pkg-*.tar.zst' | zstd -dc | tar -xf - -C "$tools" bin/nasm
+          nasm -v
       - name: Install Windows LLVM
         if: runner.os == 'Windows'
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2
@@ -207,10 +259,10 @@ jobs:
           version: "15.0.6"
       - name: Install Windows NASM
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           choco install nasm --version=2.16.03 --yes --no-progress
-          "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
       - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgGitCommitId: "9e593bb18ea69cc5095e012465dcd675a822ed0d"

@@ -34,7 +34,8 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
     final tel = telemetry;
     final profile = tel?.profile ?? TaildeskQualityProfile.smartOffice;
     final encoderName = tel?.encoder ?? _nonEmpty(codecFormat);
-    final hwTag = tel?.hwEncode == null ? '' : (tel!.hwEncode! ? ' HW' : ' SW');
+    final hwEncode = tel?.hwEncode;
+    final hwTag = hwEncode == null ? '' : (hwEncode ? ' HW' : ' SW');
     final chromaTag = _nonEmpty(chroma);
     final encoderText = [
       if (encoderName != null) '$encoderName$hwTag' else '—',
@@ -42,9 +43,12 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
     ].join(' · ');
 
     final decoderName = tel?.decoder;
-    final decHwTag =
-        tel?.hwDecode == null ? '' : (tel!.hwDecode! ? ' HW' : ' SW');
+    final hwDecode = tel?.hwDecode;
+    final decHwTag = hwDecode == null ? '' : (hwDecode ? ' HW' : ' SW');
     final decoderText = decoderName != null ? '$decoderName$decHwTag' : '—';
+    final encProfile = tel?.encoderProfile;
+    final display = tel?.display;
+    final frameId = tel?.frameId;
 
     final fpsText = _nonEmpty(fps) ?? '—';
     final speedText = _nonEmpty(speed);
@@ -93,11 +97,10 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
                   text: profile.label,
                   color: const Color(0xFF38BDF8),
                 ),
-                if (tel?.encoderProfile != null &&
-                    tel!.encoderProfile != profile) ...[
+                if (encProfile != null && encProfile != profile) ...[
                   const SizedBox(width: 4),
                   _Badge(
-                    text: '编:${tel.encoderProfile!.label}',
+                    text: '编:${encProfile.label}',
                     color: const Color(0xFFA78BFA),
                   ),
                 ],
@@ -123,12 +126,12 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
             const SizedBox(height: 6),
             _KeyValueLine(label: '编码', value: encoderText),
             _KeyValueLine(label: '解码', value: decoderText),
-            if (tel?.display != null || tel?.frameId != null)
+            if (display != null || frameId != null)
               _KeyValueLine(
                 label: '画面',
                 value: [
-                  if (tel?.display != null) '屏幕 #${tel!.display! + 1}',
-                  if (tel?.frameId != null) '帧 ${tel!.frameId}',
+                  if (display != null) '屏幕 #${display + 1}',
+                  if (frameId != null) '帧 $frameId',
                 ].join(' · '),
               ),
             Divider(height: 12, color: Colors.white.withOpacity(0.10)),
@@ -170,17 +173,17 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
   }
 
   Widget _buildPathBadge() {
-    if (pathController != null) {
+    final controller = pathController;
+    if (controller != null) {
       return ListenableBuilder(
-        listenable: pathController!,
+        listenable: controller,
         builder: (_, __) {
-          final netPath = _toNetworkPath(pathController!.path);
+          final netPath = _toNetworkPath(controller.path);
           return _pathBadgeWithAction(
             netPath,
-            label: pathController!.label,
-            warming: pathController!.rebindInProgress,
-            canRetry:
-                pathController!.canRetryDirect && onRetryDirect != null,
+            label: controller.label,
+            warming: controller.rebindInProgress,
+            canRetry: controller.canRetryDirect && onRetryDirect != null,
           );
         },
       );

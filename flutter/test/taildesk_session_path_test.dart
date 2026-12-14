@@ -397,6 +397,8 @@ void main() {
       ),
     ));
     expect(find.text('TailDesk 3.0.0'), findsOneWidget);
+    await tester.ensureVisible(find.text('文字极清'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('文字极清'));
     expect(picked, TaildeskQualityProfile.textUltra);
   });

@@ -136,7 +136,9 @@ class _TaildeskRemoteToolbarState extends State<TaildeskRemoteToolbar> {
   }
 
   Widget _buildDock(BuildContext context, TaildeskRemoteToolbarState s) {
-    return Container(
+    return Material(
+      type: MaterialType.transparency,
+      child: Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: const Color(0xE00F172A),
@@ -353,11 +355,14 @@ class _TaildeskRemoteToolbarState extends State<TaildeskRemoteToolbar> {
           ],
         ),
       ),
+      ),
     );
   }
 
   Widget _buildDisplayPopover(TaildeskRemoteToolbarState s) {
-    return Container(
+    return Material(
+      type: MaterialType.transparency,
+      child: Container(
       constraints: const BoxConstraints(maxWidth: 320),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -465,6 +470,7 @@ class _TaildeskRemoteToolbarState extends State<TaildeskRemoteToolbar> {
             ],
           ],
         ),
+      ),
       ),
     );
   }

@@ -117,8 +117,7 @@ class TaildeskSessionAdapter extends ChangeNotifier {
       clipboardDisabled: _clipboardDisabled,
       showDiagnostics: ffi.qualityMonitorModel.show,
       fullscreen: fullscreen,
-      allowFileTransfer: ffi.ffiModel.permissions['file'] != false &&
-          !bind.isDisableFileTransfer(),
+      allowFileTransfer: ffi.ffiModel.permissions['file'] != false,
       allowAudio: ffi.ffiModel.permissions['audio'] != false,
       allowClipboard:
           ffi.ffiModel.keyboard && ffi.ffiModel.permissions['clipboard'] != false,
@@ -142,8 +141,8 @@ class TaildeskSessionAdapter extends ChangeNotifier {
     await ffi.canvasModel.updateViewStyle();
   }
 
-  Future<void> switchDisplay(int displayIndex) async {
-    await openMonitorInTheSameTab(displayIndex, ffi, ffi.ffiModel.pi);
+  void switchDisplay(int displayIndex) {
+    openMonitorInTheSameTab(displayIndex, ffi, ffi.ffiModel.pi);
     notifyListeners();
   }
 

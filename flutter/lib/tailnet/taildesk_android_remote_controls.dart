@@ -340,40 +340,43 @@ class TaildeskAndroidKeyBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: BoxDecoration(
-        color: const Color(0xE00F172A),
-        border: Border(top: BorderSide(color: Colors.white.withOpacity(0.14))),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              _keyBtn('Ctrl', active: ctrl, onTap: () => onCtrlChanged(!ctrl)),
-              _keyBtn(isMacPeer ? 'Opt' : 'Alt',
-                  active: alt, onTap: () => onAltChanged(!alt)),
-              _keyBtn('Shift',
-                  active: shift, onTap: () => onShiftChanged(!shift)),
-              _keyBtn(isMacPeer ? 'Cmd' : 'Win',
-                  active: command, onTap: () => onCommandChanged(!command)),
-              _sep(),
-              _keyBtn('Esc', onTap: () => onSendKey('VK_ESCAPE')),
-              _keyBtn('Tab', onTap: () => onSendKey('VK_TAB')),
-              _keyBtn(isMacPeer ? 'Cmd+C' : 'Ctrl+C', onTap: onCopy),
-              _keyBtn(isMacPeer ? 'Cmd+V' : 'Ctrl+V', onTap: onPaste),
-              _keyBtn(isMacPeer ? 'Cmd+Z' : 'Ctrl+Z', onTap: onUndo),
-              _sep(),
-              _keyBtn('←', onTap: () => onSendKey('VK_LEFT')),
-              _keyBtn('↑', onTap: () => onSendKey('VK_UP')),
-              _keyBtn('↓', onTap: () => onSendKey('VK_DOWN')),
-              _keyBtn('→', onTap: () => onSendKey('VK_RIGHT')),
-              _sep(),
-              _keyBtn('松键', onTap: onReleaseAll),
-              _keyBtn('收起', onTap: onClose),
-            ],
+    return Material(
+      type: MaterialType.transparency,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xE00F172A),
+          border: Border(top: BorderSide(color: Colors.white.withOpacity(0.14))),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _keyBtn('Ctrl', active: ctrl, onTap: () => onCtrlChanged(!ctrl)),
+                _keyBtn(isMacPeer ? 'Opt' : 'Alt',
+                    active: alt, onTap: () => onAltChanged(!alt)),
+                _keyBtn('Shift',
+                    active: shift, onTap: () => onShiftChanged(!shift)),
+                _keyBtn(isMacPeer ? 'Cmd' : 'Win',
+                    active: command, onTap: () => onCommandChanged(!command)),
+                _sep(),
+                _keyBtn('Esc', onTap: () => onSendKey('VK_ESCAPE')),
+                _keyBtn('Tab', onTap: () => onSendKey('VK_TAB')),
+                _keyBtn(isMacPeer ? 'Cmd+C' : 'Ctrl+C', onTap: onCopy),
+                _keyBtn(isMacPeer ? 'Cmd+V' : 'Ctrl+V', onTap: onPaste),
+                _keyBtn(isMacPeer ? 'Cmd+Z' : 'Ctrl+Z', onTap: onUndo),
+                _sep(),
+                _keyBtn('←', onTap: () => onSendKey('VK_LEFT')),
+                _keyBtn('↑', onTap: () => onSendKey('VK_UP')),
+                _keyBtn('↓', onTap: () => onSendKey('VK_DOWN')),
+                _keyBtn('→', onTap: () => onSendKey('VK_RIGHT')),
+                _sep(),
+                _keyBtn('松键', onTap: onReleaseAll),
+                _keyBtn('收起', onTap: onClose),
+              ],
+            ),
           ),
         ),
       ),

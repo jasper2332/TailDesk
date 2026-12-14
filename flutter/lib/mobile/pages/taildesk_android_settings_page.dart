@@ -80,7 +80,7 @@ class _TaildeskAndroidSettingsPageState
         if (mounted) setState(_load);
       },
       onThemeModeChanged: (mode) async {
-        await MyTheme.changeThemeMode(mode);
+        await MyTheme.changeDarkMode(mode);
         if (mounted) setState(_load);
       },
     );

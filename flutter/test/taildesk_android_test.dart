@@ -294,6 +294,8 @@ void main() {
     expect(find.text('TailDesk 控制台'), findsOneWidget);
     expect(find.text('Opt'), findsOneWidget);
     expect(find.text('Cmd'), findsOneWidget);
+    await tester.ensureVisible(find.text('松键'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('松键'));
     expect(released, 1);
   });

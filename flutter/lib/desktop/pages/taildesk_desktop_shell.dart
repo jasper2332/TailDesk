@@ -352,7 +352,7 @@ class _TaildeskDesktopShellState extends State<TaildeskDesktopShell>
                   ThemeMode.light => ThemeMode.dark,
                   ThemeMode.dark => ThemeMode.system,
                 };
-                await MyTheme.changeThemeMode(next);
+                await MyTheme.changeDarkMode(next);
                 if (mounted) {
                   setState(_loadSettingsSync);
                 }
@@ -463,7 +463,7 @@ class _TaildeskDesktopShellState extends State<TaildeskDesktopShell>
             if (mounted) setState(_loadSettingsSync);
           },
           onThemeModeChanged: (mode) async {
-            await MyTheme.changeThemeMode(mode);
+            await MyTheme.changeDarkMode(mode);
             if (mounted) setState(_loadSettingsSync);
           },
         );

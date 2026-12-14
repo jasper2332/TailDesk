@@ -47,7 +47,7 @@ class _TaildeskDesktopShellState extends State<TaildeskDesktopShell>
     TaildeskDesktopShell._openSettingsCallback = _selectSettingsTab;
     windowManager.addListener(this);
     _loadSettingsSync();
-    _pollTimer = periodic_immediate(const Duration(seconds: 2), (_) async {
+    _pollTimer = periodic_immediate(const Duration(seconds: 2), () async {
       await _syncRuntimeState();
     });
   }

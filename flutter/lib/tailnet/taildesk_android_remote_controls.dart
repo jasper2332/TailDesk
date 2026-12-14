@@ -197,10 +197,10 @@ class TaildeskAndroidControlSheet extends StatelessWidget {
                         SegmentedButton<String>(
                           showSelectedIcon: false,
                           segments: const [
-                            ButtonSegment(value: 'shrink', label: Text('适应')),
+                            ButtonSegment(value: 'adaptive', label: Text('适应')),
                             ButtonSegment(value: 'original', label: Text('1:1')),
                           ],
-                          selected: {viewStyle == 'original' ? 'original' : 'shrink'},
+                          selected: {viewStyle == 'original' ? 'original' : 'adaptive'},
                           onSelectionChanged: (s) {
                             if (s.isNotEmpty) onViewStyleChanged(s.first);
                           },

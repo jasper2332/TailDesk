@@ -19,7 +19,7 @@ class TaildeskSessionAdapter extends ChangeNotifier {
   final TaildeskPresentTracker _presentTracker = TaildeskPresentTracker();
 
   TaildeskQualityProfile _profile = TaildeskQualityProfile.smartOffice;
-  String _viewStyle = kRemoteViewStyleShrink;
+  String _viewStyle = kRemoteViewStyleAdaptive;
   bool _muted = false;
   bool _clipboardDisabled = false;
   bool _followWindowResolution = false;

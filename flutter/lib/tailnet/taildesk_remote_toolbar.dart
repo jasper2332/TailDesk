@@ -44,7 +44,7 @@ class TaildeskRemoteToolbarState {
   const TaildeskRemoteToolbarState({
     required this.peerLabel,
     this.profile = TaildeskQualityProfile.smartOffice,
-    this.viewStyle = 'shrink',
+    this.viewStyle = 'adaptive',
     this.displays = const [],
     this.virtualDisplays = const [],
     this.canChangeResolution = false,
@@ -412,7 +412,7 @@ class _TaildeskRemoteToolbarState extends State<TaildeskRemoteToolbar> {
                 ChoiceChip(
                   label: const Text('适应窗口'),
                   selected: s.viewStyle != 'original',
-                  onSelected: (_) => widget.onSetViewStyle('shrink'),
+                  onSelected: (_) => widget.onSetViewStyle('adaptive'),
                 ),
                 ChoiceChip(
                   label: const Text('原始比例 1:1'),

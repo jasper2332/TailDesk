@@ -62,11 +62,11 @@ class HomePageState extends State<HomePage> {
       _chatPageTabIndex = _pages.length;
       _pages.addAll([ChatPage(type: ChatPageType.mobileMain), ServerPage()]);
     }
-    _pages.add(
-      (isAndroid && isTaildeskControllerOnly)
-          ? const TaildeskAndroidSettingsPage()
-          : SettingsPage(),
-    );
+    if (isAndroid && isTaildeskControllerOnly) {
+      _pages.add(const TaildeskAndroidSettingsPage());
+    } else {
+      _pages.add(SettingsPage());
+    }
   }
 
   @override

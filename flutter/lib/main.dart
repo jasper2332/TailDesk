@@ -364,18 +364,12 @@ void _runApp(
       title: title,
       theme: const bool.fromEnvironment('TAILDESK')
           ? TaildeskTheme.light(
-              extensions: <ThemeExtension<dynamic>>[
-                ColorThemeExtension.light,
-                TabbarTheme.light,
-              ],
+              extensions: MyTheme.lightTheme.extensions.values.toList(),
             )
           : MyTheme.lightTheme,
       darkTheme: const bool.fromEnvironment('TAILDESK')
           ? TaildeskTheme.dark(
-              extensions: <ThemeExtension<dynamic>>[
-                ColorThemeExtension.dark,
-                TabbarTheme.dark,
-              ],
+              extensions: MyTheme.darkTheme.extensions.values.toList(),
             )
           : MyTheme.darkTheme,
       themeMode: themeMode,
@@ -515,18 +509,12 @@ class _AppState extends State<App> with WidgetsBindingObserver {
               : bind.mainGetAppNameSync(),
           theme: const bool.fromEnvironment('TAILDESK')
               ? TaildeskTheme.light(
-                  extensions: <ThemeExtension<dynamic>>[
-                    ColorThemeExtension.light,
-                    TabbarTheme.light,
-                  ],
+                  extensions: MyTheme.lightTheme.extensions.values.toList(),
                 )
               : MyTheme.lightTheme,
           darkTheme: const bool.fromEnvironment('TAILDESK')
               ? TaildeskTheme.dark(
-                  extensions: <ThemeExtension<dynamic>>[
-                    ColorThemeExtension.dark,
-                    TabbarTheme.dark,
-                  ],
+                  extensions: MyTheme.darkTheme.extensions.values.toList(),
                 )
               : MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),

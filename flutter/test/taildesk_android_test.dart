@@ -256,7 +256,7 @@ void main() {
               child: TaildeskAndroidControlSheet(
                 profile: TaildeskQualityProfile.smartOffice,
                 touchMode: false,
-                viewStyle: 'shrink',
+                viewStyle: 'adaptive',
                 onSelectQuality: (_) {},
                 onTouchModeChanged: (_) {},
                 onViewStyleChanged: (_) {},

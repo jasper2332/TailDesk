@@ -129,6 +129,10 @@ jobs:
           flutter analyze lib/tailnet "${tests[@]}"
           flutter test "${tests[@]}"
           flutter test --dart-define=TAILDESK=true "${tests[@]}"
+      - name: Analyze full Dart application with generated bridge
+        if: github.event_name == 'push' || inputs.build-native
+        working-directory: flutter
+        run: dart analyze lib
       - name: Compile complete TailDesk Dart kernel
         if: github.event_name == 'push' || inputs.build-native
         working-directory: flutter
@@ -247,9 +251,12 @@ jobs:
           app=flutter/build/macos/Build/Products/Release/RustDesk.app
           arch=x86_64
           if [[ "${{ matrix.name }}" == macos-arm64 ]]; then arch=arm64; fi
-          lipo target/release/librustdesk.dylib -verify_arch "$arch"
+          # Check the dylib embedded by Runner's Embed Libraries phase.
+          core="$app/Contents/Frameworks/liblibrustdesk.dylib"
+          lipo "$core" -verify_arch "$arch"
           lipo "$app/Contents/MacOS/RustDesk" -verify_arch "$arch"
-          otool -L target/release/librustdesk.dylib | grep -F 'ScreenCaptureKit.framework/'
+          lipo "$app/Contents/MacOS/service" -verify_arch "$arch"
+          otool -L "$core" | grep -F 'ScreenCaptureKit.framework/'
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 12.3
           ditto -c -k --sequesterRsrc --keepParent "$app" "artifacts/TailDesk-${{ matrix.name }}.zip"
       - name: Archive Windows application
@@ -258,8 +265,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force artifacts | Out-Null
           $release = "flutter/build/windows/x64/runner/Release"
-          foreach ($file in "rustdesk.exe", "librustdesk.dll", "dylib_virtual_display.dll", "data/flutter_assets") {
-            if (-not (Test-Path -LiteralPath "$release/$file")) { throw "Missing Windows payload $file" }
+          $payload = @(
+            "rustdesk.exe", "librustdesk.dll", "dylib_virtual_display.dll", "flutter_windows.dll",
+            "data/app.so", "data/icudtl.dat", "data/flutter_assets/AssetManifest.bin"
+          )
+          foreach ($file in $payload) {
+            if (-not (Test-Path -LiteralPath "$release/$file" -PathType Leaf)) { throw "Missing Windows payload $file" }
           }
           Compress-Archive -Path "$release/*" -DestinationPath artifacts/TailDesk-windows-x64.zip
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

@@ -55,7 +55,7 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
     final transportText = tel?.transport?.toUpperCase() ?? '—';
 
     return Container(
-      constraints: const BoxConstraints(maxWidth: 304),
+      constraints: const BoxConstraints(maxWidth: 332),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: const Color(0xDC0F172A),
@@ -80,7 +80,10 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 const Text(
                   'TailDesk 3.0',
@@ -90,19 +93,15 @@ class TaildeskDiagnosticsOverlay extends StatelessWidget {
                     color: Colors.white,
                   ),
                 ),
-                const SizedBox(width: 6),
                 _Badge(
                   text: profile.label,
                   color: const Color(0xFF38BDF8),
                 ),
-                if (encProfile != null && encProfile != profile) ...[
-                  const SizedBox(width: 4),
+                if (encProfile != null && encProfile != profile)
                   _Badge(
                     text: '编:${encProfile.label}',
                     color: const Color(0xFFA78BFA),
                   ),
-                ],
-                const Spacer(),
                 _buildPathBadge(),
               ],
             ),

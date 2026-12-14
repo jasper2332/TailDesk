@@ -124,7 +124,8 @@ void main() {
 
     final first = controller.triggerRebind();
     expect(controller.rebindInProgress, isTrue);
-    await controller.triggerRebind();
+    final second = controller.triggerRebind();
+    expect(identical(first, second), isTrue);
 
     pathJson = jsonEncode({
       'path': 'direct',
@@ -132,7 +133,7 @@ void main() {
       'warming': false,
     });
     gate.complete();
-    await first;
+    await Future.wait([first, second]);
 
     expect(calls, ['readPath', 'warmup', 'readPath']);
     expect(controller.rebindInProgress, isFalse);

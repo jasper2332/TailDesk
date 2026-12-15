@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       platform:
-        description: Native platform (all builds desktop only, all-with-android also needs signing secrets)
+        description: Native platform (all builds desktop only; android uses signing secrets or an ephemeral self-signed key)
         type: choice
         default: all
         options:
@@ -362,7 +362,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev llvm-dev nasm ninja-build pkg-config openjdk-17-jdk-headless
-          python -m pip install cmake==4.3.0
+          python -m pip install --only-binary=:all: cmake==4.3.0
           echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
@@ -371,7 +371,12 @@ jobs:
           cache: true
       - name: Apply upstream Flutter dropdown patch
         shell: bash
-        run: git -C "$(dirname "$(dirname "$(command -v flutter)")")" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+        run: |
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          patch_file="$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          if ! git -C "$flutter_root" apply --reverse --check "$patch_file" 2>/dev/null; then
+            git -C "$flutter_root" apply "$patch_file"
+          fi
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
         with:
@@ -382,10 +387,16 @@ jobs:
         env:
           NDK_PATH: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.cache/vcpkg-android"
+          mkdir -p "$GITHUB_WORKSPACE/.cache/vcpkg-android" "$ANDROID_HOME/ndk"
+          if [ ! -e "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            ln -s "$NDK_PATH" "$ANDROID_HOME/ndk/28.2.13676358"
+          fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt" ]; then
+            set +o pipefail
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            set -o pipefail
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
           fi
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -422,7 +433,7 @@ jobs:
         with:
           name: bridge-artifact
           path: ./
-      - name: Restore persistent Android signing key
+      - name: Prepare Android signing key
         shell: python
         env:
           KEYSTORE_BASE64: ${{ secrets.TAILDESK_ANDROID_KEYSTORE_BASE64 }}
@@ -431,20 +442,44 @@ jobs:
         run: |
           import base64
           import os
+          import secrets
+          import subprocess
           from pathlib import Path
 
           names = ("KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_PASSWORD")
-          if any(not os.environ[name] for name in names):
-              raise SystemExit("Configure the persistent TailDesk Android signing secrets before building")
+          values = {name: os.environ.get(name, "") for name in names}
+          missing = [name for name, value in values.items() if not value]
           keystore = Path(os.environ["RUNNER_TEMP"]) / "taildesk-release.p12"
-          encoded = "".join(os.environ["KEYSTORE_BASE64"].split())
-          keystore.write_bytes(base64.b64decode(encoded, validate=True))
+
+          if not missing:
+              encoded = "".join(values["KEYSTORE_BASE64"].split())
+              keystore.write_bytes(base64.b64decode(encoded, validate=True))
+              store_password = values["KEYSTORE_PASSWORD"]
+              key_password = values["KEY_PASSWORD"]
+          elif len(missing) == len(names):
+              print("::warning::Android signing secrets are not configured; generating an ephemeral self-signed PKCS12 keystore (future upgrades require uninstalling the prior APK).")
+              password = secrets.token_hex(16)
+              keytool = Path(os.environ["JAVA_HOME"]) / "bin" / "keytool"
+              if keystore.exists():
+                  keystore.unlink()
+              subprocess.run([
+                  str(keytool), "-genkeypair", "-noprompt",
+                  "-keystore", str(keystore), "-storetype", "PKCS12",
+                  "-alias", "taildesk", "-keyalg", "RSA", "-keysize", "2048",
+                  "-validity", "3650", "-dname", "CN=TailDesk Ephemeral, O=TailDesk",
+                  "-storepass", password, "-keypass", password,
+              ], check=True)
+              store_password = password
+              key_password = password
+          else:
+              raise SystemExit("Partially configured Android signing secrets; missing: " + ", ".join(missing))
+
           keystore.chmod(0o600)
           properties = Path(os.environ["RUNNER_TEMP"]) / "taildesk-key.properties"
           properties.write_text(
               "storeFile=" + str(keystore) + "\nstoreType=PKCS12\nkeyAlias=taildesk\n"
-              + "storePassword=" + os.environ["KEYSTORE_PASSWORD"] + "\n"
-              + "keyPassword=" + os.environ["KEY_PASSWORD"] + "\n", encoding="utf-8")
+              + "storePassword=" + store_password + "\n"
+              + "keyPassword=" + key_password + "\n", encoding="utf-8")
           properties.chmod(0o600)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               output.write(f"TAILDESK_ANDROID_KEY_PROPERTIES={properties}\n")

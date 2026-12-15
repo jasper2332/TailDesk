@@ -788,6 +788,8 @@ class OverlayDialogManager {
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
 
+  bool get hasDialogs => _dialogs.isNotEmpty;
+
   OverlayEntry? _mobileActionsOverlayEntry;
   RxBool mobileActionsOverlayVisible = true.obs;
 
@@ -829,13 +831,8 @@ class OverlayDialogManager {
       String? tag,
       bool useAnimation = true,
       bool forceGlobal = false}) {
-    final overlayState =
+    OverlayState? resolveOverlay() =>
         forceGlobal ? globalKey.currentState?.overlay : _overlayKeyState.state;
-
-    if (overlayState == null) {
-      return Future.error(
-          "[OverlayDialogManager] Failed to show dialog, _overlayState is null, call [setOverlayState] first");
-    }
 
     final String dialogTag;
     if (tag != null) {
@@ -845,11 +842,19 @@ class OverlayDialogManager {
       _tagCount++;
     }
 
+    if (_dialogs.containsKey(dialogTag)) {
+      final previous = _dialogs.remove(dialogTag);
+      previous?.complete(null);
+      BackButtonInterceptor.removeByName(dialogTag);
+    }
+
     final dialog = Dialog<T>();
     _dialogs[dialogTag] = dialog;
 
     close([res]) {
-      _dialogs.remove(dialogTag);
+      if (identical(_dialogs[dialogTag], dialog)) {
+        _dialogs.remove(dialogTag);
+      }
       try {
         dialog.complete(res);
       } catch (e) {
@@ -858,33 +863,60 @@ class OverlayDialogManager {
       BackButtonInterceptor.removeByName(dialogTag);
     }
 
-    dialog.entry = OverlayEntry(builder: (context) {
-      bool innerClicked = false;
-      return Listener(
-          onPointerUp: (_) {
-            if (!innerClicked && clickMaskDismiss) {
-              close();
-            }
-            innerClicked = false;
-          },
-          child: Container(
-              color: Theme.of(context).brightness == Brightness.light
-                  ? Colors.black12
-                  : Colors.black45,
-              child: StatefulBuilder(builder: (context, setState) {
-                return Listener(
-                  onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
-                );
-              })));
-    });
-    overlayState.insert(dialog.entry!);
+    void insertWithOverlay(OverlayState targetOverlay) {
+      if (dialog.completer.isCompleted ||
+          !identical(_dialogs[dialogTag], dialog)) {
+        return;
+      }
+      dialog.entry = OverlayEntry(builder: (context) {
+        bool innerClicked = false;
+        return Listener(
+            onPointerUp: (_) {
+              if (!innerClicked && clickMaskDismiss) {
+                close();
+              }
+              innerClicked = false;
+            },
+            child: Container(
+                color: Theme.of(context).brightness == Brightness.light
+                    ? Colors.black12
+                    : Colors.black45,
+                child: StatefulBuilder(builder: (context, setState) {
+                  return Listener(
+                    onPointerUp: (_) => innerClicked = true,
+                    child: builder(setState, close, targetOverlay.context),
+                  );
+                })));
+      });
+      targetOverlay.insert(dialog.entry!);
+    }
+
     BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
       if (backDismiss) {
         close();
       }
       return true;
     }, name: dialogTag);
+
+    final overlayState = resolveOverlay();
+    if (overlayState != null && overlayState.mounted) {
+      insertWithOverlay(overlayState);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (dialog.completer.isCompleted ||
+            !identical(_dialogs[dialogTag], dialog)) {
+          return;
+        }
+        final targetOverlay = resolveOverlay();
+        if (targetOverlay != null && targetOverlay.mounted) {
+          insertWithOverlay(targetOverlay);
+        } else {
+          debugPrint(
+              "[OverlayDialogManager] Failed to show dialog '$dialogTag', _overlayState is null");
+          close();
+        }
+      });
+    }
     return dialog.completer.future;
   }
 

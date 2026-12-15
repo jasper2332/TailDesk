@@ -72,6 +72,7 @@ class MainFlutterWindow: NSWindow {
             // Register the plugin which you want access from other isolate.
             // DesktopLifecyclePlugin.register(with: controller.registrar(forPlugin: "DesktopLifecyclePlugin"))
             // Note: copy below from above RegisterGeneratedPlugins
+            MacOSSubWindowLifecycleBridge.attach(to: controller)
             self.setMethodHandler(registrar: controller.registrar(forPlugin: "RustDeskPlugin"))
             DesktopDropPlugin.register(with: controller.registrar(forPlugin: "DesktopDropPlugin"))
             DeviceInfoPlusMacosPlugin.register(with: controller.registrar(forPlugin: "DeviceInfoPlusMacosPlugin"))
@@ -312,5 +313,118 @@ class MainFlutterWindow: NSWindow {
                     result(FlutterMethodNotImplemented)
                 }
         })
+    }
+}
+
+/// Bridges native AppKit sub-window visibility/focus transitions to secondary Flutter engines.
+private final class MacOSSubWindowLifecycleBridge: NSObject {
+    private static var associatedKey: UInt8 = 0
+
+    private weak var viewController: FlutterViewController?
+    private let channel: FlutterMethodChannel
+    private var observers: [NSObjectProtocol] = []
+    private weak var observedWindow: NSWindow?
+
+    static func attach(to controller: FlutterViewController) {
+        if objc_getAssociatedObject(controller, &associatedKey) != nil {
+            return
+        }
+        let bridge = MacOSSubWindowLifecycleBridge(controller: controller)
+        objc_setAssociatedObject(
+            controller,
+            &associatedKey,
+            bridge,
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+    }
+
+    private init(controller: FlutterViewController) {
+        self.viewController = controller
+        let registrar = controller.registrar(forPlugin: "MacOSWindowLifecyclePlugin")
+        self.channel = FlutterMethodChannel(
+            name: "org.rustdesk.rustdesk/macos_window_lifecycle",
+            binaryMessenger: registrar.messenger
+        )
+        super.init()
+        self.channel.setMethodCallHandler { [weak self] call, result in
+            self?.handleMethodCall(call, result: result)
+        }
+        attachWindowObserversIfReady()
+        DispatchQueue.main.async { [weak self] in
+            self?.attachWindowObserversIfReady()
+        }
+    }
+
+    deinit {
+        removeWindowObservers()
+    }
+
+    private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        switch call.method {
+        case "getWindowVisibility":
+            guard let view = viewController?.view, let window = view.window else {
+                result(["visible": false, "isKey": false])
+                return
+            }
+            attachWindowObserversIfReady()
+            let visible = window.isVisible && !window.isMiniaturized
+            let isKey = window.isKeyWindow || window.isMainWindow
+            if visible {
+                view.needsDisplay = true
+            }
+            result(["visible": visible, "isKey": isKey])
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    private func attachWindowObserversIfReady() {
+        guard let window = viewController?.view.window else {
+            return
+        }
+        if observedWindow === window && !observers.isEmpty {
+            return
+        }
+        removeWindowObservers()
+        observedWindow = window
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didExposeNotification,
+        ]
+        for name in names {
+            let observer = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                self?.notifyIfVisible()
+            }
+            observers.append(observer)
+        }
+        let closeObserver = center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            self?.removeWindowObservers()
+        }
+        observers.append(closeObserver)
+    }
+
+    private func removeWindowObservers() {
+        let center = NotificationCenter.default
+        for observer in observers {
+            center.removeObserver(observer)
+        }
+        observers.removeAll()
+        observedWindow = nil
+    }
+
+    private func notifyIfVisible() {
+        guard let view = viewController?.view, let window = view.window else {
+            return
+        }
+        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        if visible {
+            view.needsDisplay = true
+            let isKey = window.isKeyWindow || window.isMainWindow
+            channel.invokeMethod("onWindowVisible", arguments: ["isKey": isKey])
+        }
     }
 }

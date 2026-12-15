@@ -194,22 +194,42 @@ class RustDeskMultiWindowManager {
             type, remoteId, msg, windows, screenRect != null);
         return MultiWindowCallResult(windowId, null);
       } else {
-        return call(type, methodName, msg);
+        try {
+          return await call(type, methodName, msg);
+        } catch (e) {
+          debugPrint(
+              'Failed to invoke cached $type window, creating a new one: $e');
+          final stale = List<int>.from(windows);
+          windows.clear();
+          _activeWindows.removeAll(stale);
+          _inactiveWindows.removeAll(stale);
+          final windowId = await newSessionWindow(
+              type, remoteId, msg, windows, screenRect != null);
+          return MultiWindowCallResult(windowId, null);
+        }
       }
     } else {
       if (_inactiveWindows.isNotEmpty) {
-        for (final windowId in windows) {
+        for (final windowId in List<int>.from(windows)) {
           if (_inactiveWindows.contains(windowId)) {
-            if (screenRect == null) {
-              await restoreWindowPosition(type,
-                  windowId: windowId, peerId: remoteId);
+            try {
+              if (screenRect == null) {
+                await restoreWindowPosition(type,
+                    windowId: windowId, peerId: remoteId);
+              }
+              await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
+              if (methodName != kWindowEventNewRemoteDesktop) {
+                WindowController.fromWindowId(windowId).show();
+              }
+              registerActiveWindow(windowId);
+              return MultiWindowCallResult(windowId, null);
+            } catch (e) {
+              debugPrint(
+                  'Failed to reuse inactive $type window $windowId: $e');
+              windows.remove(windowId);
+              _activeWindows.remove(windowId);
+              _inactiveWindows.remove(windowId);
             }
-            await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
-            if (methodName != kWindowEventNewRemoteDesktop) {
-              WindowController.fromWindowId(windowId).show();
-            }
-            registerActiveWindow(windowId);
-            return MultiWindowCallResult(windowId, null);
           }
         }
       }
@@ -256,10 +276,17 @@ class RustDeskMultiWindowManager {
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
     if (windows.length > 1 || !openInTabs) {
-      for (final windowId in windows) {
-        if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
-          return MultiWindowCallResult(windowId, null);
+      for (final windowId in List<int>.from(windows)) {
+        try {
+          if (await DesktopMultiWindow.invokeMethod(
+              windowId, kWindowEventActiveSession, remoteId)) {
+            return MultiWindowCallResult(windowId, null);
+          }
+        } catch (e) {
+          debugPrint('Failed to activate $type window $windowId: $e');
+          windows.remove(windowId);
+          _activeWindows.remove(windowId);
+          _inactiveWindows.remove(windowId);
         }
       }
     }

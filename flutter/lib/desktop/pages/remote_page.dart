@@ -68,6 +68,14 @@ class RemotePage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
 
+  bool get needsReconnectOnReuse {
+    final state = _lastState.value as _RemotePageState?;
+    return state == null ||
+        !state.mounted ||
+        state._ffi.closed ||
+        state._ffi.ffiModel.hasTerminalConnectionError;
+  }
+
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
     // Release before removing the source tab. Its delayed disposal must not
@@ -170,6 +178,9 @@ class _RemotePageState extends State<RemotePage>
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
+    if (Get.isRegistered<FFI>(tag: widget.id)) {
+      Get.delete<FFI>(tag: widget.id, force: true);
+    }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       if (const bool.fromEnvironment('TAILDESK')) _ffi.taildeskPath?.start();
@@ -204,8 +215,13 @@ class _RemotePageState extends State<RemotePage>
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted || _ffi.closed) return;
+      if (_ffi.ffiModel.pi.isSet.isFalse &&
+          _ffi.ffiModel.waitForFirstImage.isTrue &&
+          !_ffi.dialogManager.hasDialogs) {
+        _ffi.dialogManager
+            .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      }
     });
     WakelockManager.enable(_uniqueKey);
 
@@ -717,8 +733,11 @@ class _RemotePageState extends State<RemotePage>
           overlays: SystemUiOverlay.values);
     }
     WakelockManager.disable(_uniqueKey);
-    await Get.delete<FFI>(tag: widget.id);
-    removeSharedStates(widget.id);
+    if (!Get.isRegistered<FFI>(tag: widget.id) ||
+        identical(Get.find<FFI>(tag: widget.id), _ffi)) {
+      await Get.delete<FFI>(tag: widget.id);
+      removeSharedStates(widget.id);
+    }
   }
 
   Widget emptyOverlay() => BlockableOverlay(

@@ -10,6 +10,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+import 'package:flutter_hbb/desktop/utils/macos_subwindow_lifecycle.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -90,7 +91,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           tabController.closeBy(peerId!);
         },
         page: RemotePage(
-          key: ValueKey(peerId),
+          key: UniqueKey(),
           id: peerId!,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -107,6 +108,12 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       _update_remote_count();
     }
     tabController.onRemoved = (_, id) => onRemoveId(id);
+    tabController.onCleared = (keys) {
+      for (final id in keys) {
+        _cleanupTabState(id);
+      }
+      _update_remote_count();
+    };
     rustDeskWinManager.setMethodHandler(_remoteMethodHandler);
   }
 
@@ -114,7 +121,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   void initState() {
     super.initState();
 
-    if (!_isScreenRectSet) {
+    if (!_isScreenRectSet && !isMacOS) {
       Future.delayed(Duration.zero, () {
         restoreWindowPosition(
           WindowType.RemoteDesktop,
@@ -385,6 +392,11 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     _update_remote_count();
   }
 
+  void _cleanupTabState(String id) {
+    ConnectionTypeState.delete(id);
+    stateGlobal.relativeMouseModeState.remove(id);
+  }
+
   int windowId() {
     return widget.params["windowId"];
   }
@@ -445,38 +457,47 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             WindowType.RemoteDesktop, display, screenRect);
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
           await windowOnTop(windowId());
+          if (isMacOS) {
+            unawaited(MacOSSubWindowLifecycle.instance.syncVisibility());
+          }
         });
       });
       ConnectionTypeState.init(id);
-      tabController.add(TabInfo(
-        key: id,
-        label: id,
-        selectedIcon: selectedIcon,
-        unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
+      tabController.replaceOrAdd(
+        TabInfo(
+          key: id,
+          label: id,
+          selectedIcon: selectedIcon,
+          unselectedIcon: unselectedIcon,
+          onTabCloseButton: () async {
+            if (await desktopTryShowTabAuditDialogCloseCancelled(
+              id: id,
+              tabController: tabController,
+            )) {
+              return;
+            }
+            tabController.closeBy(id);
+          },
+          page: RemotePage(
+            key: UniqueKey(),
             id: id,
+            sessionId: sessionId == null ? null : SessionID(sessionId),
+            tabWindowId: tabWindowId,
+            display: display,
+            displays: displays?.cast<int>(),
+            password: args['password'],
+            toolbarState: ToolbarState(),
             tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(id);
-        },
-        page: RemotePage(
-          key: ValueKey(id),
-          id: id,
-          sessionId: sessionId == null ? null : SessionID(sessionId),
-          tabWindowId: tabWindowId,
-          display: display,
-          displays: displays?.cast<int>(),
-          password: args['password'],
-          toolbarState: ToolbarState(),
-          tabController: tabController,
-          switchUuid: switchUuid,
-          forceRelay: args['forceRelay'],
-          isSharedPassword: args['isSharedPassword'],
+            switchUuid: switchUuid,
+            forceRelay: args['forceRelay'],
+            isSharedPassword: args['isSharedPassword'],
+          ),
         ),
-      ));
+        shouldReplace: (existing) {
+          final page = existing.page;
+          return page is RemotePage && page.needsReconnectOnReuse;
+        },
+      );
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
@@ -484,9 +505,16 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
     } else if (call.method == kWindowEventActiveSession) {
+      final existing = tabController.widget(call.arguments);
+      if (existing is RemotePage && existing.needsReconnectOnReuse) {
+        return false;
+      }
       final jumpOk = tabController.jumpToByKey(call.arguments);
       if (jumpOk) {
-        windowOnTop(windowId());
+        await windowOnTop(windowId());
+        if (isMacOS) {
+          unawaited(MacOSSubWindowLifecycle.instance.syncVisibility());
+        }
       }
       return jumpOk;
     } else if (call.method == kWindowEventActiveDisplaySession) {

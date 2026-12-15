@@ -6,10 +6,12 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' hide TabBarTheme;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
+import 'package:flutter_hbb/desktop/utils/macos_subwindow_lifecycle.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -58,6 +60,43 @@ enum DesktopTabType {
   install,
 }
 
+/// Resolves the widget list passed to [PageView] while keeping existing tab instances
+/// intact across same-length or append transitions, and replacing stale widgets when
+/// tab instances change (e.g., hidden window reused for a new connection).
+@visibleForTesting
+List<Widget> resolveTabPageWidgets(
+  List<Widget> currentCache,
+  List<Widget> tabPages,
+) {
+  if (tabPages.length == currentCache.length) {
+    bool allIdentical = true;
+    for (int i = 0; i < tabPages.length; i++) {
+      if (!identical(currentCache[i], tabPages[i])) {
+        allIdentical = false;
+        break;
+      }
+    }
+    if (allIdentical) {
+      return currentCache;
+    }
+  } else if (currentCache.isNotEmpty &&
+      tabPages.length == currentCache.length + 1) {
+    bool prefixIdentical = true;
+    for (int i = 0; i < currentCache.length; i++) {
+      if (!identical(currentCache[i], tabPages[i])) {
+        prefixIdentical = false;
+        break;
+      }
+    }
+    if (prefixIdentical) {
+      // Preserve existing PageView child instances so appending a tab doesn't re-init earlier tabs.
+      currentCache.add(tabPages.last);
+      return currentCache;
+    }
+  }
+  return List<Widget>.from(tabPages);
+}
+
 class DesktopTabState {
   final List<TabInfo> tabs = [];
   final ScrollPosController scrollController =
@@ -99,12 +138,44 @@ class DesktopTabController {
   /// index, key
   Function(int, String)? onRemoved;
   Function(String)? onSelected;
+  Function(List<String>)? onCleared;
   Future<void> Function()? onCloseWindow;
 
   DesktopTabController(
-      {required this.tabType, this.onRemoved, this.onSelected});
+      {required this.tabType,
+      this.onRemoved,
+      this.onSelected,
+      this.onCleared});
 
   int get length => state.value.tabs.length;
+
+  bool replaceOrAdd(
+    TabInfo tab, {
+    bool Function(TabInfo existing)? shouldReplace,
+  }) {
+    if (!isDesktop) return false;
+    final index = state.value.tabs.indexWhere((e) => e.key == tab.key);
+    if (index >= 0) {
+      if (shouldReplace != null && shouldReplace(state.value.tabs[index])) {
+        state.update((val) {
+          if (val != null) {
+            val.tabs[index] = tab;
+          }
+        });
+        state.value.scrollController.itemCount = state.value.tabs.length;
+        try {
+          jumpTo(index, callOnSelected: false);
+        } catch (e) {
+          debugPrint("Failed to jumpTo: $e");
+        }
+        return true;
+      }
+      add(tab);
+      return false;
+    }
+    add(tab);
+    return true;
+  }
 
   void add(TabInfo tab) {
     if (!isDesktop) return;
@@ -212,8 +283,14 @@ class DesktopTabController {
   }
 
   void clear() {
+    final removedKeys = state.value.tabs.map((e) => e.key).toList();
     state.value.tabs.clear();
+    state.value.scrollController.itemCount = 0;
+    state.value.selected = 0;
     state.refresh();
+    if (removedKeys.isNotEmpty) {
+      onCleared?.call(removedKeys);
+    }
   }
 
   Widget? widget(String key) {
@@ -377,6 +454,9 @@ class _DesktopTabState extends State<DesktopTab>
   @override
   void onWindowFocus() {
     stateGlobal.isFocused.value = true;
+    if (isMacOS && !isMainWindow) {
+      unawaited(MacOSSubWindowLifecycle.instance.syncVisibility());
+    }
   }
 
   @override
@@ -450,6 +530,18 @@ class _DesktopTabState extends State<DesktopTab>
           if (!res) return;
         }
         controller.clear();
+      }
+      if (_tabWidgets.isNotEmpty) {
+        if (mounted) {
+          setState(() {
+            _tabWidgets = [];
+          });
+        }
+        SchedulerBinding.instance.scheduleForcedFrame();
+        try {
+          await SchedulerBinding.instance.endOfFrame
+              .timeout(const Duration(milliseconds: 150));
+        } catch (_) {}
       }
       await windowController.hide();
       await rustDeskWinManager
@@ -566,24 +658,9 @@ class _DesktopTabState extends State<DesktopTab>
                 }).toList();
               }
 
-              /// to-do refactor, separate connection state and UI state for remote session.
-              /// [workaround] PageView children need an immutable list, after it has been passed into PageView
-              final tabLen = state.value.tabs.length;
-              if (tabLen == _tabWidgets.length) {
-                return _tabWidgets;
-              } else if (_tabWidgets.isNotEmpty &&
-                  tabLen == _tabWidgets.length + 1) {
-                /// On add. Use the previous list(pointer) to prevent item's state init twice.
-                /// *[_tabWidgets.isNotEmpty] means TabsWindow(remote_tab_page or file_manager_tab_page) opened before, but was hidden. In this case, we have to reload, otherwise the child can't be built.
-                _tabWidgets.add(state.value.tabs.last.page);
-                return _tabWidgets;
-              } else {
-                /// On remove or change. Use new list(pointer) to reload list children so that items loading order is normal.
-                /// the Widgets in list must enable [AutomaticKeepAliveClientMixin]
-                final newList = state.value.tabs.map((v) => v.page).toList();
-                _tabWidgets = newList;
-                return newList;
-              }
+              final tabPages = state.value.tabs.map((v) => v.page).toList();
+              _tabWidgets = resolveTabPageWidgets(_tabWidgets, tabPages);
+              return _tabWidgets;
             }())));
     if (tabType == DesktopTabType.remoteScreen) {
       return Container(color: kColorCanvas, child: child);

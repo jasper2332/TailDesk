@@ -31,6 +31,7 @@ import 'package:flutter_hbb/tailnet/taildesk_session_path.dart';
 import 'package:flutter_hbb/tailnet/tailscale_status.dart';
 import 'package:flutter_hbb/tailnet/taildesk_android_network.dart'
     show isTaildeskReconnectableError;
+import 'package:flutter_hbb/desktop/utils/macos_subwindow_lifecycle.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
@@ -137,6 +138,8 @@ class FfiModel with ChangeNotifier {
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
+  bool hasTerminalConnectionError = false;
+  int _firstImageEpoch = 0;
 
   Timer? timerScreenshot;
 
@@ -891,13 +894,13 @@ class FfiModel with ChangeNotifier {
   /// Handle the message box event based on [evt] and [id].
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (parent.target == null) return;
+    MacOSSubWindowLifecycle.instance.ensureFramesEnabledIfVisible();
     final dialogManager = parent.target!.dialogManager;
     final tailnetAddress = const bool.fromEnvironment('TAILDESK')
         ? taildeskPeerAddress(peerId)
         : null;
     final rawType = evt['type'];
     final type = tailnetAddress != null &&
-            _pi.isSet.isTrue &&
             (rawType == 'relay-hint' || rawType == 'relay-hint2')
         ? 'error'
         : rawType;
@@ -1134,6 +1137,9 @@ class FfiModel with ChangeNotifier {
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;
+      if (title == 'Connection Error' || type.contains('error')) {
+        hasTerminalConnectionError = true;
+      }
     }
   }
 
@@ -1150,6 +1156,7 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    hasTerminalConnectionError = false;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1167,6 +1174,7 @@ class FfiModel with ChangeNotifier {
       String text,
       OverlayDialogManager dialogManager,
       String peerId) async {
+    hasTerminalConnectionError = true;
     var hint = "\n\n${translate('relay_hint_tip')}";
     if (text.contains("10054") || text.contains("104")) {
       hint = "";
@@ -1374,6 +1382,9 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    MacOSSubWindowLifecycle.instance.ensureFramesEnabledIfVisible();
+    final peerInfoStartEpoch = _firstImageEpoch;
+    hasTerminalConnectionError = false;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1489,7 +1500,9 @@ class FfiModel with ChangeNotifier {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (_firstImageEpoch == peerInfoStartEpoch) {
+          waitForFirstImage.value = true;
+        }
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -4161,6 +4174,7 @@ class FFI {
     List<int>? displays,
   }) {
     closed = false;
+    ffiModel.hasTerminalConnectionError = false;
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&
@@ -4355,6 +4369,8 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    MacOSSubWindowLifecycle.instance.ensureFramesEnabledIfVisible();
+    ffiModel._firstImageEpoch++;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
